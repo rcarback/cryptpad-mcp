@@ -1,0 +1,76 @@
+[workspace]
+resolver = "3"
+members = ["crates/cryptpad-encoding"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.98.1"
+version = "0.1.0"
+license = "AGPL-3.0-or-later"
+
+[workspace.dependencies]
+sha2 = "0.11.3"
+crypto_secretbox = "0.1.1"
+ed25519-dalek = "3.0.0"
+x25519-dalek = "3.0.0"
+scrypt = "0.12.0"
+base64 = "0.23.1"
+hex = "0.4.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["full"] }
+tokio-tungstenite = { version = "0.30.0", features = ["native-tls"] }
+futures-util = "0.3.34"
+reqwest = { version = "0.13.5", features = ["json"] }
+thiserror = "2.0.21"
+anyhow = "1.0.105"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+url = "2.5.9"
+rand = "0.10.5"
+proptest = "1.12.0"
+
+[workspace.lints.rust]
+missing-docs          = "warn"
+nonstandard-style     = "warn"
+redundant-lifetimes   = "warn"
+rust-2018-idioms      = "deny"
+unreachable-pub       = "warn"
+unsafe-code           = "deny"   # see Unsafe Code section
+unused-extern-crates  = "warn"
+unused-imports        = "warn"
+unused-must-use       = "warn"
+unused-qualifications = "warn"
+unused-results        = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Panic prevention
+unwrap-used           = "deny"
+expect-used           = "warn"
+panic                 = "deny"
+panic-in-result-fn    = "deny"
+unimplemented         = "deny"
+indexing-slicing       = "warn"   # prefer .get() with explicit handling
+# No cheating
+allow-attributes      = "deny"
+# Code hygiene
+dbg-macro             = "warn"
+todo                  = "deny"
+print-stdout          = "deny"
+print-stderr          = "deny"
+redundant-clone       = "warn"
+uninlined-format-args = "warn"
+manual-string-new     = "warn"
+use-self              = "warn"
+# Safety
+await-holding-lock    = "deny"
+large-futures         = "deny"
+exit                  = "deny"
+mem-forget            = "deny"
+# Pedantic relaxations (too noisy)
+module-name-repetitions = "allow"
+similar-names           = "allow"
+
+[workspace.lints.rustdoc]
+all = "warn"
