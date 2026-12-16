@@ -1,0 +1,30 @@
+[package]
+name = "cryptpad-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+crypto_secretbox = { workspace = true }
+cryptpad-blob = { path = "../cryptpad-blob" }
+cryptpad-chainpad = { path = "../cryptpad-chainpad" }
+cryptpad-crypto = { path = "../cryptpad-crypto" }
+cryptpad-encoding = { path = "../cryptpad-encoding" }
+cryptpad-netflux = { path = "../cryptpad-netflux" }
+rand = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true }
+futures-util = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+
+[lints]
+workspace = true
