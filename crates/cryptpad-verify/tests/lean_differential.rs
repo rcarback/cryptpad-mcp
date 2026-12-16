@@ -8,10 +8,10 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
 use cryptpad_blob::{BlobError, ChunkNonce};
-use cryptpad_chainpad::Operation;
+use cryptpad_chainpad::{ChainPadError, Operation};
 use cryptpad_encoding::{
-    broken_text_encode, decode_hash_b64, decode_hex, encode_hash_b64, encode_hex, sortify_key_lt,
-    string_to_utf16, utf16_len,
+    EncodingError, broken_text_encode, decode_hash_b64, decode_hex, encode_hash_b64, encode_hex,
+    sortify_key_lt, string_to_utf16, utf16_len,
 };
 use cryptpad_netflux::{ChannelPhase, ChannelSyncState, HistoryKeeperMsg};
 use proptest::prelude::*;
@@ -52,6 +52,9 @@ impl OracleProcess {
     }
 
     fn query(&mut self, request: &str) -> Result<String, String> {
+        if request.contains(['\n', '\r']) {
+            return Err("cryptpad-oracle request must not contain CR or LF".to_owned());
+        }
         self.stdin
             .write_all(request.as_bytes())
             .map_err(|err| format!("failed to write request to cryptpad-oracle: {err}"))?;
@@ -95,6 +98,31 @@ fn query_oracle(request: &str) -> Result<String, TestCaseError> {
         Err(err) => return Err(TestCaseError::fail(format!("oracle mutex poisoned: {err}"))),
     };
     guard.query(request).map_err(TestCaseError::fail)
+}
+
+fn encode_decimal_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return "-".to_owned();
+    }
+    bytes
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn decode_decimal_bytes(csv: &str) -> Result<Vec<u8>, TestCaseError> {
+    if csv == "-" {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for tok in csv.split(',') {
+        let byte = tok.parse::<u8>().map_err(|err| {
+            TestCaseError::fail(format!("invalid decimal byte {tok:?} from oracle: {err}"))
+        })?;
+        out.push(byte);
+    }
+    Ok(out)
 }
 
 fn encode_u16_hex(units: &[u16]) -> String {
@@ -164,6 +192,70 @@ fn format_opt_hex_str(val: Option<&str>) -> String {
         None => "NONE".to_owned(),
         Some(s) => format!("S{}", encode_hex(s.as_bytes())),
     }
+}
+
+fn hex_decode_input_strategy() -> BoxedStrategy<String> {
+    let fixed_interesting = prop_oneof![
+        Just(String::new()),
+        Just("0".to_owned()),
+        Just("a".to_owned()),
+        Just("F".to_owned()),
+        Just("00".to_owned()),
+        Just("ff".to_owned()),
+        Just("FF".to_owned()),
+        Just("aB".to_owned()),
+        Just("DeAdBeEf".to_owned()),
+        Just("0g".to_owned()),
+        Just("g0".to_owned()),
+        Just("/".to_owned()),
+        Just(" ".to_owned()),
+        Just("ab cd".to_owned()),
+        Just("é".to_owned()),
+        Just("🚀".to_owned()),
+        Just("00\n00".to_owned()),
+        Just("00\t00".to_owned()),
+    ];
+
+    let lower_hex = prop::collection::vec(any::<u8>(), 0..=64).prop_map(|bs| encode_hex(&bs));
+    let upper_hex = prop::collection::vec(any::<u8>(), 0..=64)
+        .prop_map(|bs| encode_hex(&bs).to_ascii_uppercase());
+    let mixed_hex = prop::collection::vec((any::<u8>(), any::<bool>(), any::<bool>()), 0..=64)
+        .prop_map(|items| {
+            let mut out = String::with_capacity(items.len().saturating_mul(2));
+            for (b, hi_upper, lo_upper) in items {
+                let pair = encode_hex(&[b]);
+                let mut chars = pair.chars();
+                if let Some(hi) = chars.next() {
+                    out.push(if hi_upper {
+                        hi.to_ascii_uppercase()
+                    } else {
+                        hi
+                    });
+                }
+                if let Some(lo) = chars.next() {
+                    out.push(if lo_upper {
+                        lo.to_ascii_uppercase()
+                    } else {
+                        lo
+                    });
+                }
+            }
+            out
+        });
+    let odd_hex = (prop::collection::vec(any::<u8>(), 0..=32), "[0-9a-fA-F]")
+        .prop_map(|(bs, extra)| format!("{}{extra}", encode_hex(&bs)));
+    let invalid_ascii = "[0-9a-fA-FgGzZ/ \t\n\\-=]{1,32}";
+
+    prop_oneof![
+        3 => fixed_interesting,
+        3 => lower_hex,
+        3 => upper_hex,
+        3 => mixed_hex,
+        3 => odd_hex,
+        3 => invalid_ascii,
+        2 => unicode_string_strategy(16),
+    ]
+    .boxed()
 }
 
 fn unicode_char_strategy() -> BoxedStrategy<char> {
@@ -384,14 +476,24 @@ impl SyncEvent {
     }
 }
 
-fn netflux_trace_strategy() -> BoxedStrategy<(String, u64, Vec<SyncEvent>)> {
+#[derive(Debug, Clone, Copy)]
+enum InitSyncPhase {
+    Joining,
+    Syncing,
+}
+
+fn netflux_trace_strategy() -> BoxedStrategy<(InitSyncPhase, String, u64, Vec<SyncEvent>)> {
+    let init_phase = prop_oneof![
+        1 => Just(InitSyncPhase::Joining),
+        2 => Just(InitSyncPhase::Syncing),
+    ];
     let chan_id = prop_oneof![
         Just("0123456789abcdef0123456789abcdef".to_owned()),
         Just("chan:alpha".to_owned()),
         unicode_string_strategy(10),
     ];
-    (chan_id, 1u64..=1_000u64)
-        .prop_flat_map(|(chan, txid)| {
+    (init_phase, chan_id, 1u64..=1_000u64)
+        .prop_flat_map(|(phase, chan, txid)| {
             let foreign_chan = format!("{chan}_other");
             let foreign_tx = txid.saturating_add(1);
 
@@ -435,6 +537,7 @@ fn netflux_trace_strategy() -> BoxedStrategy<(String, u64, Vec<SyncEvent>)> {
             ];
 
             (
+                Just(phase),
                 Just(chan),
                 Just(txid),
                 prop::collection::vec(event_strat, 0..=30),
@@ -444,19 +547,49 @@ fn netflux_trace_strategy() -> BoxedStrategy<(String, u64, Vec<SyncEvent>)> {
 }
 
 fn check_hex_case(bytes: &[u8]) -> Result<(), TestCaseError> {
-    let rust_hex = encode_hex(bytes);
-    let rust_decoded = decode_hex(&rust_hex)
-        .map_err(|err| TestCaseError::fail(format!("Rust decode_hex failed: {err}")))?;
-    prop_assert_eq!(rust_decoded.as_slice(), bytes);
-
-    let reply = query_oracle(&format!("hex\t{rust_hex}"))?;
-    let Some(lean_hex) = reply.strip_prefix("OK\t") else {
+    let reply = query_oracle(&format!("hex\t{}", encode_decimal_bytes(bytes)))?;
+    let parts: Vec<&str> = reply.split('\t').collect();
+    let ["OK", lean_hex] = parts.as_slice() else {
         return Err(TestCaseError::fail(format!(
             "unexpected Lean hex reply: {reply}"
         )));
     };
-    prop_assert_eq!(rust_hex, lean_hex);
+    prop_assert_eq!(encode_hex(bytes), *lean_hex);
+    prop_assert_eq!(decode_hex(lean_hex), Ok(bytes.to_vec()));
     Ok(())
+}
+
+fn check_hex_decode_case(s: &str) -> Result<(), TestCaseError> {
+    let reply = query_oracle(&format!(
+        "hex_decode\t{}",
+        encode_decimal_bytes(s.as_bytes())
+    ))?;
+    let parts: Vec<&str> = reply.split('\t').collect();
+    match decode_hex(s) {
+        Ok(rust_bytes) => {
+            let ["OK", bytes_csv] = parts.as_slice() else {
+                return Err(TestCaseError::fail(format!(
+                    "Rust decode_hex({s:?}) succeeded with {rust_bytes:?} but Lean returned: {reply}"
+                )));
+            };
+            let lean_bytes = decode_decimal_bytes(bytes_csv)?;
+            prop_assert_eq!(rust_bytes, lean_bytes);
+            Ok(())
+        }
+        Err(EncodingError::InvalidHexLength | EncodingError::InvalidHexChar(_)) => {
+            let ["ERR"] = parts.as_slice() else {
+                return Err(TestCaseError::fail(format!(
+                    "Rust decode_hex({s:?}) returned Err but Lean returned: {reply}"
+                )));
+            };
+            Ok(())
+        }
+        Err(err @ (EncodingError::InvalidBase64 | EncodingError::InvalidUtf16)) => {
+            Err(TestCaseError::fail(format!(
+                "unexpected Rust EncodingError from decode_hex({s:?}): {err}"
+            )))
+        }
+    }
 }
 
 fn check_hash_b64_case(bytes: &[u8]) -> Result<(), TestCaseError> {
@@ -466,12 +599,13 @@ fn check_hash_b64_case(bytes: &[u8]) -> Result<(), TestCaseError> {
     prop_assert_eq!(rust_decoded.as_slice(), bytes);
 
     let reply = query_oracle(&format!("hash_b64\t{}", encode_hex(bytes)))?;
-    let Some(lean_b64) = reply.strip_prefix("OK\t") else {
+    let parts: Vec<&str> = reply.split('\t').collect();
+    let ["OK", lean_b64] = parts.as_slice() else {
         return Err(TestCaseError::fail(format!(
             "unexpected Lean hash_b64 reply: {reply}"
         )));
     };
-    prop_assert_eq!(rust_b64, lean_b64);
+    prop_assert_eq!(rust_b64, *lean_b64);
     Ok(())
 }
 
@@ -481,9 +615,7 @@ fn check_broken_utf16_case(s: &str) -> Result<(), TestCaseError> {
 
     let reply = query_oracle(&format!("broken_utf16\t{}", encode_hex(s.as_bytes())))?;
     let parts: Vec<&str> = reply.split('\t').collect();
-    let (Some(&"OK"), Some(len_str), Some(broken_hex)) =
-        (parts.first(), parts.get(1), parts.get(2))
-    else {
+    let ["OK", len_str, broken_hex] = parts.as_slice() else {
         return Err(TestCaseError::fail(format!(
             "unexpected Lean broken_utf16 reply: {reply}"
         )));
@@ -497,6 +629,19 @@ fn check_broken_utf16_case(s: &str) -> Result<(), TestCaseError> {
     prop_assert_eq!(rust_len, lean_len);
     prop_assert_eq!(rust_broken, lean_broken);
     Ok(())
+}
+
+fn is_chainpad_out_of_bounds(err: &ChainPadError) -> bool {
+    match err {
+        ChainPadError::OutOfBounds { .. } => true,
+        ChainPadError::Encoding(_)
+        | ChainPadError::InvalidOperation(_)
+        | ChainPadError::InvalidWireMessage(_)
+        | ChainPadError::InvalidCheckpoint(_)
+        | ChainPadError::DocHashMismatch { .. }
+        | ChainPadError::ParentMsgHashMismatch { .. }
+        | ChainPadError::Serialization(_) => false,
+    }
 }
 
 fn check_op_apply_case(
@@ -562,23 +707,11 @@ fn check_op_apply_case(
     );
     let reply = query_oracle(&req)?;
 
+    let parts: Vec<&str> = reply.split('\t').collect();
     match (op.apply(&doc), op.invert(&doc)) {
         (Ok(rust_after), Ok(rust_inv)) => {
-            let parts: Vec<&str> = reply.split('\t').collect();
-            let (
-                Some(&"OK"),
-                Some(after_hex),
-                Some(inv_off_str),
-                Some(inv_rem_str),
-                Some(inv_ins_hex),
-            ) = (
-                parts.first(),
-                parts.get(1),
-                parts.get(2),
-                parts.get(3),
-                parts.get(4),
-            )
-            else {
+            prop_assert!(!oob_mode);
+            let ["OK", after_hex, inv_off_str, inv_rem_str, inv_ins_hex] = parts.as_slice() else {
                 return Err(TestCaseError::fail(format!(
                     "Rust succeeded but Lean returned: {reply}"
                 )));
@@ -604,12 +737,25 @@ fn check_op_apply_case(
             prop_assert_eq!(roundtrip, doc);
             Ok(())
         }
-        (Err(_), Err(_)) => {
-            prop_assert_eq!(reply, "ERR");
+        (Err(apply_err), Err(invert_err)) => {
+            if !is_chainpad_out_of_bounds(&apply_err) || !is_chainpad_out_of_bounds(&invert_err) {
+                return Err(TestCaseError::fail(format!(
+                    "expected ChainPadError::OutOfBounds from apply/invert, got apply={apply_err:?}, invert={invert_err:?}"
+                )));
+            }
+            prop_assert!(oob_mode);
+            let ["ERR"] = parts.as_slice() else {
+                return Err(TestCaseError::fail(format!(
+                    "Rust returned OutOfBounds but Lean returned: {reply}"
+                )));
+            };
             Ok(())
         }
-        (apply_res, invert_res) => Err(TestCaseError::fail(format!(
-            "Rust apply/invert disagreed: apply={apply_res:?}, invert={invert_res:?}"
+        (Ok(after), Err(invert_err)) => Err(TestCaseError::fail(format!(
+            "Rust apply succeeded ({after:?}) but invert failed: {invert_err:?}"
+        ))),
+        (Err(apply_err), Ok(inv)) => Err(TestCaseError::fail(format!(
+            "Rust apply failed ({apply_err:?}) but invert succeeded: {inv:?}"
         ))),
     }
 }
@@ -645,9 +791,10 @@ fn check_blob_nonce_case(base: [u8; 24], k: u32) -> Result<(), TestCaseError> {
     }
 
     let reply = query_oracle(&format!("blob_nonce\t{}\t{k}", encode_hex(&base)))?;
+    let parts: Vec<&str> = reply.split('\t').collect();
     match rust_err {
         None => {
-            let Some(lean_hex) = reply.strip_prefix("OK\t") else {
+            let ["OK", lean_hex] = parts.as_slice() else {
                 return Err(TestCaseError::fail(format!(
                     "Rust nonce succeeded but Lean returned: {reply}"
                 )));
@@ -658,21 +805,41 @@ fn check_blob_nonce_case(base: [u8; 24], k: u32) -> Result<(), TestCaseError> {
             Ok(())
         }
         Some(BlobError::NonceOverflow) => {
-            prop_assert_eq!(reply, "ERR");
+            let ["ERR"] = parts.as_slice() else {
+                return Err(TestCaseError::fail(format!(
+                    "Rust nonce overflowed but Lean returned: {reply}"
+                )));
+            };
             Ok(())
         }
-        Some(other) => Err(TestCaseError::fail(format!(
-            "unexpected Rust BlobError on increment: {other}"
+        Some(
+            err @ (BlobError::TruncatedPrefix
+            | BlobError::TruncatedMetadata { .. }
+            | BlobError::DecryptionFailed
+            | BlobError::MetadataTooLarge { .. }
+            | BlobError::InvalidMetadataJson(_)),
+        ) => Err(TestCaseError::fail(format!(
+            "unexpected Rust BlobError on increment: {err}"
         ))),
     }
 }
 
 fn check_netflux_sync_case(
+    init_phase: InitSyncPhase,
     chan_id: &str,
     txid: u64,
     events: &[SyncEvent],
 ) -> Result<(), TestCaseError> {
-    let mut rust_state = ChannelSyncState::syncing(chan_id.to_owned(), txid, None);
+    let (init_phase_wire, mut rust_state) = match init_phase {
+        InitSyncPhase::Joining => (
+            "joining",
+            ChannelSyncState::new(chan_id.to_owned(), txid, None),
+        ),
+        InitSyncPhase::Syncing => (
+            "syncing",
+            ChannelSyncState::syncing(chan_id.to_owned(), txid, None),
+        ),
+    };
     let mut encoded_events = Vec::with_capacity(events.len());
     for ev in events {
         ev.apply_rust(&mut rust_state);
@@ -685,27 +852,12 @@ fn check_netflux_sync_case(
     };
 
     let req = format!(
-        "netflux_sync\t{}\t{txid}\t{events_spec}",
+        "netflux_sync\t{init_phase_wire}\t{}\t{txid}\t{events_spec}",
         encode_hex(chan_id.as_bytes())
     );
     let reply = query_oracle(&req)?;
     let parts: Vec<&str> = reply.split('\t').collect();
-    let (
-        Some(&"OK"),
-        Some(phase_str),
-        Some(vk_tok),
-        Some(applied_tok),
-        Some(live_tok),
-        Some(err_tok),
-    ) = (
-        parts.first(),
-        parts.get(1),
-        parts.get(2),
-        parts.get(3),
-        parts.get(4),
-        parts.get(5),
-    )
-    else {
+    let ["OK", phase_str, vk_tok, applied_tok, live_tok, err_tok] = parts.as_slice() else {
         return Err(TestCaseError::fail(format!(
             "unexpected Lean netflux_sync reply: {reply}"
         )));
@@ -734,12 +886,25 @@ fn check_netflux_sync_case(
     Ok(())
 }
 
+#[test]
+fn oracle_rejects_embedded_newlines() {
+    let lf = query_oracle("hex\t0\nhex\t1");
+    assert!(lf.is_err(), "expected LF in request to be rejected");
+    let cr = query_oracle("hex\t0\rhex\t1");
+    assert!(cr.is_err(), "expected CR in request to be rejected");
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
     #[test]
     fn prop_hex_matches_lean(bytes in prop::collection::vec(any::<u8>(), 0..=128)) {
         check_hex_case(&bytes)?;
+    }
+
+    #[test]
+    fn prop_hex_decode_matches_lean(s in hex_decode_input_strategy()) {
+        check_hex_decode_case(&s)?;
     }
 
     #[test]
@@ -782,8 +947,8 @@ proptest! {
 
     #[test]
     fn prop_netflux_sync_matches_lean(
-        (chan_id, txid, events) in netflux_trace_strategy(),
+        (init_phase, chan_id, txid, events) in netflux_trace_strategy(),
     ) {
-        check_netflux_sync_case(&chan_id, txid, &events)?;
+        check_netflux_sync_case(init_phase, &chan_id, txid, &events)?;
     }
 }
