@@ -611,3 +611,125 @@ fn wire_parser_rejects_malformed_messages() {
     assert!(Message::from_wire_string("[2,[[-1,0,\"x\"],\"abc\"],\"def\"]").is_err());
     assert!(Message::from_wire_string("[2,[[0,0,123],\"abc\"],\"def\"]").is_err());
 }
+
+#[test]
+fn debug_redacts_chain_state_and_operation_plaintext() {
+    let secret_doc = "classified-pad-body-987654";
+    let state = ChainState {
+        doc: secret_doc.to_owned(),
+        head_msg_hash: MSG1_HASH.to_owned(),
+        patch_count: 3,
+    };
+    let state_dbg = format!("{state:?}");
+    assert!(!state_dbg.contains(secret_doc));
+    assert!(state_dbg.contains("[REDACTED]"));
+    assert!(state_dbg.contains(MSG1_HASH));
+
+    let outcome_dbg = format!("{:?}", WriteOutcome::Accepted(state));
+    assert!(!outcome_dbg.contains(secret_doc));
+    assert!(outcome_dbg.contains("[REDACTED]"));
+
+    // Use a distinctive UTF-16 code unit sequence ("🚀" = [55357, 56960]).
+    let op = Operation {
+        offset: 4,
+        to_remove: 1,
+        to_insert: string_to_utf16("🚀"),
+    };
+    let op_dbg = format!("{op:?}");
+    assert!(!op_dbg.contains("55357"));
+    assert!(!op_dbg.contains("56960"));
+    assert!(op_dbg.contains("[REDACTED]"));
+
+    let patch = Patch {
+        operations: vec![op],
+        parent_hash: EMPTY_STR_HASH.to_owned(),
+        is_checkpoint: false,
+    };
+    let patch_dbg = format!("{patch:?}");
+    assert!(!patch_dbg.contains("55357"));
+    assert!(!patch_dbg.contains("56960"));
+    assert!(patch_dbg.contains("[REDACTED]"));
+
+    let msg = Message {
+        msg_type: MessageType::Patch,
+        patch,
+        last_msg_hash: ZERO_MSG_HASH.to_owned(),
+    };
+    let msg_dbg = format!("{msg:?}");
+    assert!(!msg_dbg.contains("55357"));
+    assert!(!msg_dbg.contains("56960"));
+    assert!(msg_dbg.contains("[REDACTED]"));
+}
+
+#[test]
+fn replay_history_hashes_raw_wire_with_alternate_json_escaping() {
+    // Valid JSON using \u0021 instead of literal '!' in msg2.
+    let alt_msg2_wire = r#"[2,[[17,0,"\u0021"],"3a0c0edc6cb60b1e67e48764ad732c65e40378ba934933b48417319e4fafc650"],"0cc1bafb1f82355d6cb0d53a6ba292413829617ea1b50f236158d53744ec7e8f"]"#;
+    let alt_msg2_hash = chainpad_sha256_hex(alt_msg2_wire);
+    assert_ne!(alt_msg2_hash, MSG2_HASH);
+
+    let after_alt_state = ChainState {
+        doc: r#"{"content":"Hi 🚀!"}"#.to_owned(),
+        head_msg_hash: alt_msg2_hash,
+        patch_count: 2,
+    };
+    let Some(next_msgs) = must_ok(build_next_messages(
+        &after_alt_state,
+        r#"{"content":"Hi 🚀!!"}"#,
+    )) else {
+        return;
+    };
+    let Some(msg3) = must_some(next_msgs.first(), "linked patch after alt-escaped msg") else {
+        return;
+    };
+    let Some(msg3_wire) = must_ok(msg3.to_wire_string()) else {
+        return;
+    };
+    let msg3_hash = chainpad_sha256_hex(&msg3_wire);
+
+    assert_eq!(
+        must_ok(replay_history(&[
+            MSG1_WIRE.to_owned(),
+            alt_msg2_wire.to_owned(),
+            msg3_wire,
+        ])),
+        Some(ChainState {
+            doc: r#"{"content":"Hi 🚀!!"}"#.to_owned(),
+            head_msg_hash: msg3_hash,
+            patch_count: 3,
+        })
+    );
+
+    // Also verify a root checkpoint with alternate JSON escaping links cleanly to its child.
+    let alt_cp_wire = r#"[4,[[0,20,"{\"content\":\"Hi 🚀\u0021\"}"],"95f737ea22a304054dec56c8a2e2f6e8b57f1a017536d1cc8417cc72053a8d37"],"f1154c8c5e599d2372b701876b7d2ae12db7e9ddc01378b74af2526c84e52e1d"]"#;
+    let alt_cp_hash = chainpad_sha256_hex(alt_cp_wire);
+    assert_ne!(alt_cp_hash, CP_MSG_HASH);
+
+    let after_alt_cp = ChainState {
+        doc: r#"{"content":"Hi 🚀!"}"#.to_owned(),
+        head_msg_hash: alt_cp_hash,
+        patch_count: 0,
+    };
+    let Some(cp_children) = must_ok(build_next_messages(
+        &after_alt_cp,
+        r#"{"content":"Hi 🚀!!"}"#,
+    )) else {
+        return;
+    };
+    let Some(cp_child) = must_some(cp_children.first(), "linked patch after alt-escaped cp") else {
+        return;
+    };
+    let Some(cp_child_wire) = must_ok(cp_child.to_wire_string()) else {
+        return;
+    };
+    let cp_child_hash = chainpad_sha256_hex(&cp_child_wire);
+
+    assert_eq!(
+        must_ok(replay_history(&[alt_cp_wire.to_owned(), cp_child_wire])),
+        Some(ChainState {
+            doc: r#"{"content":"Hi 🚀!!"}"#.to_owned(),
+            head_msg_hash: cp_child_hash,
+            patch_count: 1,
+        })
+    );
+}

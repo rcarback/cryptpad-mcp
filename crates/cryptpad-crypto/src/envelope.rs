@@ -65,7 +65,7 @@ pub fn sign_attached(payload: &[u8], ed_secret_64: &[u8; 64]) -> Result<Vec<u8>,
 ///
 /// # Errors
 ///
-/// Returns [`CryptoError::DecryptionFailed`] if `XSalsa20Poly1305` encryption fails, or
+/// Returns [`CryptoError::EncryptionFailed`] if `XSalsa20Poly1305` encryption fails, or
 /// [`CryptoError::InvalidSecretKey`] if `keys.sign_key` is inconsistent.
 pub fn encrypt_wire_with_nonce(
     plaintext: &str,
@@ -75,7 +75,7 @@ pub fn encrypt_wire_with_nonce(
     let cipher = XSalsa20Poly1305::new((&keys.view.crypt_key).into());
     let ciphertext = cipher
         .encrypt(Nonce::from_slice(&nonce), plaintext.as_bytes())
-        .map_err(|_| CryptoError::DecryptionFailed)?;
+        .map_err(|_| CryptoError::EncryptionFailed)?;
 
     let inner = format!(
         "{}|{}",
@@ -89,7 +89,7 @@ pub fn encrypt_wire_with_nonce(
         let digest: [u8; 64] = Sha512::digest(plaintext.as_bytes()).into();
         let cp_id_bytes = digest
             .first_chunk::<8>()
-            .ok_or(CryptoError::DecryptionFailed)?;
+            .ok_or(CryptoError::EncryptionFailed)?;
         let cp_id = encode_standard_b64(cp_id_bytes);
         Ok(format!("cp|{cp_id}|{wire_msg}"))
     } else {

@@ -39,8 +39,11 @@ pub enum CryptoError {
     /// Attached `Ed25519` wire signature failed verification.
     #[error("invalid Ed25519 signature")]
     InvalidSignature,
-    /// Authenticated `XSalsa20Poly1305` encryption or decryption failed.
-    #[error("XSalsa20Poly1305 operation failed")]
+    /// Authenticated `XSalsa20Poly1305` encryption failed.
+    #[error("XSalsa20Poly1305 encryption failed")]
+    EncryptionFailed,
+    /// Authenticated `XSalsa20Poly1305` decryption failed.
+    #[error("XSalsa20Poly1305 decryption failed")]
     DecryptionFailed,
     /// Wire envelope structure is malformed.
     #[error("invalid wire envelope format: {0}")]

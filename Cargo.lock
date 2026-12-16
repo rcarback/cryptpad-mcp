@@ -375,7 +375,6 @@ dependencies = [
  "anyhow",
  "cryptpad-client",
  "cryptpad-crypto",
- "serde",
  "serde_json",
  "tokio",
  "tracing",

@@ -67,7 +67,7 @@ pub const fn compute_encrypted_size(plain_bytes: usize, meta_json_bytes: usize) 
 /// Returns [`BlobError::InvalidMetadataJson`] if `metadata` cannot be serialized to JSON,
 /// [`BlobError::MetadataTooLarge`] if the encrypted metadata box exceeds
 /// [`MAX_METADATA_BOX_LEN`], [`BlobError::NonceOverflow`] if the 192-bit chunk nonce overflows,
-/// or [`BlobError::DecryptionFailed`] if `XSalsa20Poly1305` encryption fails.
+/// or [`BlobError::EncryptionFailed`] if `XSalsa20Poly1305` encryption fails.
 pub fn encrypt_blob_chunks(
     plaintext: &[u8],
     metadata: &serde_json::Value,
@@ -88,7 +88,7 @@ pub fn encrypt_blob_chunks(
 
     let meta_box = cipher
         .encrypt(Nonce::from_slice(nonce.as_bytes()), meta_bytes.as_slice())
-        .map_err(|_| BlobError::DecryptionFailed)?;
+        .map_err(|_| BlobError::EncryptionFailed)?;
     let meta_len_u16 = u16::try_from(meta_box.len()).map_err(|_| BlobError::MetadataTooLarge {
         actual: meta_box.len(),
         max: MAX_METADATA_BOX_LEN,
@@ -106,7 +106,7 @@ pub fn encrypt_blob_chunks(
         nonce.increment()?;
         let cipher_chunk = cipher
             .encrypt(Nonce::from_slice(nonce.as_bytes()), plain_chunk)
-            .map_err(|_| BlobError::DecryptionFailed)?;
+            .map_err(|_| BlobError::EncryptionFailed)?;
         pieces.push(cipher_chunk);
     }
 

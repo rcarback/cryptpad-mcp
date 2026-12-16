@@ -14,8 +14,11 @@ pub enum BlobError {
         /// Remaining bytes available after the 2-byte prefix.
         actual: usize,
     },
-    /// Authenticated `XSalsa20Poly1305` encryption or decryption failed.
-    #[error("XSalsa20Poly1305 operation failed")]
+    /// Authenticated `XSalsa20Poly1305` encryption failed.
+    #[error("XSalsa20Poly1305 encryption failed")]
+    EncryptionFailed,
+    /// Authenticated `XSalsa20Poly1305` decryption failed.
+    #[error("XSalsa20Poly1305 decryption failed")]
     DecryptionFailed,
     /// Encrypted metadata box exceeds the 65,535-byte `u16` length prefix limit.
     #[error("metadata box too large: {actual} bytes exceeds maximum of {max}")]

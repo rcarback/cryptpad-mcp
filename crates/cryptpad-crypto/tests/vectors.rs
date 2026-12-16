@@ -515,6 +515,36 @@ fn test_debug_redacts_secrets() {
     };
     let dec_dbg = format!("{dec:?}");
     assert!(!dec_dbg.contains("super-secret-plaintext"));
+
+    let Some(parsed_file) = must_ok(parse_file_url(
+        "https://cryptpad.example/file/#/2/file/AAECAwQFBgcICQoLDA0ODxAR/",
+    )) else {
+        return;
+    };
+    let parsed_file_dbg = format!("{parsed_file:?}");
+    assert!(!parsed_file_dbg.contains("AAECAwQFBgcICQoLDA0ODxAR"));
+    assert!(parsed_file_dbg.contains("[REDACTED]"));
+
+    let Some(file_keys) = must_ok(derive_file2("AAECAwQFBgcICQoLDA0ODxAR", None)) else {
+        return;
+    };
+    let file_keys_dbg = format!("{file_keys:?}");
+    assert!(!file_keys_dbg.contains("AAECAwQFBgcICQoLDA0ODxAR"));
+    assert!(!file_keys_dbg.contains(&format!("{:?}", file_keys.crypt_key)));
+    assert!(file_keys_dbg.contains("[REDACTED]"));
+
+    let Some(account_keys) = must_ok(derive_account("alice", "super-secret-password", "salt"))
+    else {
+        return;
+    };
+    let account_dbg = format!("{account_keys:?}");
+    assert!(!account_dbg.contains(&format!("{:?}", account_keys.encryption_seed)));
+    assert!(!account_dbg.contains(&format!("{:?}", account_keys.channel_seed)));
+    assert!(!account_dbg.contains(&format!("{:?}", account_keys.curve_secret)));
+    assert!(!account_dbg.contains(&format!("{:?}", account_keys.ed_secret)));
+    assert!(!account_dbg.contains(&format!("{:?}", account_keys.block_sign_secret)));
+    assert!(!account_dbg.contains(&format!("{:?}", account_keys.block_symmetric)));
+    assert!(account_dbg.contains("[REDACTED]"));
 }
 
 fn assert_invalid_url<T: core::fmt::Debug>(res: Result<T, CryptoError>) -> Option<CryptoError> {

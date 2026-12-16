@@ -1,11 +1,15 @@
 //! UTF-16 `ChainPad` operations, inversion, and surrogate-safe minimal diff construction.
 
+use core::fmt;
+
 use cryptpad_encoding::{EncodingError, string_to_utf16};
 
 use crate::error::ChainPadError;
 
 /// A single `ChainPad` string edit expressed in UTF-16 code units (`[offset, toRemove, toInsert]`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Implements a redacted [`fmt::Debug`] so inserted plaintext UTF-16 code units are not logged.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Operation {
     /// Start offset in UTF-16 code units.
     pub offset: usize,
@@ -13,6 +17,16 @@ pub struct Operation {
     pub to_remove: usize,
     /// Replacement UTF-16 code units inserted at `offset`.
     pub to_insert: Vec<u16>,
+}
+
+impl fmt::Debug for Operation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Operation")
+            .field("offset", &self.offset)
+            .field("to_remove", &self.to_remove)
+            .field("to_insert", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl Operation {

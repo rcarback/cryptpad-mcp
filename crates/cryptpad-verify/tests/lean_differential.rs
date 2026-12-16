@@ -815,6 +815,7 @@ fn check_blob_nonce_case(base: [u8; 24], k: u32) -> Result<(), TestCaseError> {
         Some(
             err @ (BlobError::TruncatedPrefix
             | BlobError::TruncatedMetadata { .. }
+            | BlobError::EncryptionFailed
             | BlobError::DecryptionFailed
             | BlobError::MetadataTooLarge { .. }
             | BlobError::InvalidMetadataJson(_)),

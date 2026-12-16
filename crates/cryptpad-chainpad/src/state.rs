@@ -1,5 +1,7 @@
 //! `ChainPad` materialized state, checkpoint scheduling, history replay, and optimistic writes.
 
+use core::fmt;
+
 use cryptpad_encoding::{string_to_utf16, utf16_to_string};
 
 use crate::error::ChainPadError;
@@ -11,7 +13,9 @@ use crate::patch::{Message, MessageType, Patch};
 pub const CHECKPOINT_INTERVAL: usize = 50;
 
 /// Materialized `ChainPad` document state at a known message head.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Implements a redacted [`fmt::Debug`] so decrypted document plaintext is not logged.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ChainState {
     /// Current UTF-8 document text.
     pub doc: String,
@@ -19,6 +23,16 @@ pub struct ChainState {
     pub head_msg_hash: String,
     /// Number of non-checkpoint patches applied since genesis or the last checkpoint.
     pub patch_count: usize,
+}
+
+impl fmt::Debug for ChainState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChainState")
+            .field("doc", &"[REDACTED]")
+            .field("head_msg_hash", &self.head_msg_hash)
+            .field("patch_count", &self.patch_count)
+            .finish()
+    }
 }
 
 impl ChainState {
@@ -119,6 +133,14 @@ pub fn try_optimistic_write(
     msg: &Message,
 ) -> Result<WriteOutcome, ChainPadError> {
     let next_head = msg.hash_of()?;
+    apply_message_with_hash(current, msg, next_head)
+}
+
+fn apply_message_with_hash(
+    current: &ChainState,
+    msg: &Message,
+    next_head: String,
+) -> Result<WriteOutcome, ChainPadError> {
     if msg.last_msg_hash != current.head_msg_hash {
         return Ok(WriteOutcome::StaleHead {
             expected: msg.last_msg_hash.clone(),
@@ -161,25 +183,35 @@ pub fn replay_history(wire_messages: &[String]) -> Result<ChainState, ChainPadEr
 
     let first_msg = Message::from_wire_string(first_wire)?;
     let mut state = match first_msg.msg_type {
-        MessageType::Checkpoint => adopt_root_checkpoint(&first_msg)?,
+        MessageType::Checkpoint => {
+            adopt_root_checkpoint(&first_msg, chainpad_sha256_hex(first_wire))?
+        }
         MessageType::Patch => {
             if first_msg.is_zero_message() {
                 ChainState::genesis()
             } else {
-                apply_chained_message(&ChainState::genesis(), &first_msg)?
+                apply_chained_message_with_hash(
+                    &ChainState::genesis(),
+                    &first_msg,
+                    chainpad_sha256_hex(first_wire),
+                )?
             }
         }
     };
 
     for wire in rest {
         let msg = Message::from_wire_string(wire)?;
-        state = apply_chained_message(&state, &msg)?;
+        let wire_hash = chainpad_sha256_hex(wire);
+        state = apply_chained_message_with_hash(&state, &msg, wire_hash)?;
     }
 
     Ok(state)
 }
 
-fn adopt_root_checkpoint(msg: &Message) -> Result<ChainState, ChainPadError> {
+fn adopt_root_checkpoint(
+    msg: &Message,
+    head_msg_hash: String,
+) -> Result<ChainState, ChainPadError> {
     let [op] = msg.patch.operations.as_slice() else {
         return Err(ChainPadError::InvalidCheckpoint(
             "checkpoint must contain exactly one operation".to_owned(),
@@ -200,7 +232,6 @@ fn adopt_root_checkpoint(msg: &Message) -> Result<ChainState, ChainPadError> {
         });
     }
 
-    let head_msg_hash = msg.hash_of()?;
     Ok(ChainState {
         doc,
         head_msg_hash,
@@ -208,8 +239,12 @@ fn adopt_root_checkpoint(msg: &Message) -> Result<ChainState, ChainPadError> {
     })
 }
 
-fn apply_chained_message(current: &ChainState, msg: &Message) -> Result<ChainState, ChainPadError> {
-    match try_optimistic_write(current, msg)? {
+fn apply_chained_message_with_hash(
+    current: &ChainState,
+    msg: &Message,
+    next_head: String,
+) -> Result<ChainState, ChainPadError> {
+    match apply_message_with_hash(current, msg, next_head)? {
         WriteOutcome::Accepted(next_state) => Ok(next_state),
         WriteOutcome::StaleHead { expected, actual } => Err(ChainPadError::ParentMsgHashMismatch {
             expected: actual,

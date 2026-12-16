@@ -302,8 +302,15 @@ impl McpServer {
             "type": mime_type,
         });
 
-        let account = derive_account(username, password, custom_salt)
-            .map_err(|err| format!("account key derivation failed: {err}"))?;
+        let account_username = username.to_owned();
+        let account_password = password.to_owned();
+        let account_salt = custom_salt.to_owned();
+        let account = tokio::task::spawn_blocking(move || {
+            derive_account(&account_username, &account_password, &account_salt)
+        })
+        .await
+        .map_err(|err| format!("account key derivation task failed: {err}"))?
+        .map_err(|err| format!("account key derivation failed: {err}"))?;
 
         let file_url = Box::pin(self.client.upload_blob(
             origin,

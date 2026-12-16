@@ -12,6 +12,7 @@ use cryptpad_netflux::{
 use ed25519_dalek::{Signature, VerifyingKey};
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{WebSocketStream, accept_async};
@@ -37,12 +38,17 @@ fn must_some<T>(opt: Option<T>, msg: &str) -> T {
     }
 }
 
-async fn send_server_frame(ws: &mut ServerWs, frame: &ServerFrame) {
+async fn send_server_frame<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    frame: &ServerFrame,
+) {
     let text = must(frame.encode());
     must(ws.send(Message::Text(text.into())).await);
 }
 
-async fn recv_client_frame(ws: &mut ServerWs) -> ClientFrame {
+async fn recv_client_frame<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+) -> ClientFrame {
     loop {
         let msg = must(must_some(
             ws.next().await,
@@ -58,7 +64,9 @@ async fn recv_client_frame(ws: &mut ServerWs) -> ClientFrame {
     }
 }
 
-async fn expect_client_join(ws: &mut ServerWs) -> (u64, String) {
+async fn expect_client_join<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+) -> (u64, String) {
     match recv_client_frame(ws).await {
         ClientFrame::Join(seq, chan) => (seq, chan),
         ClientFrame::Ping(_)
@@ -68,7 +76,10 @@ async fn expect_client_join(ws: &mut ServerWs) -> (u64, String) {
     }
 }
 
-async fn expect_client_msg(ws: &mut ServerWs, expected_target: &str) -> (u64, String) {
+async fn expect_client_msg<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    expected_target: &str,
+) -> (u64, String) {
     match recv_client_frame(ws).await {
         ClientFrame::Msg(seq, target, payload) => {
             assert_eq!(target, expected_target);
@@ -81,7 +92,11 @@ async fn expect_client_msg(ws: &mut ServerWs, expected_target: &str) -> (u64, St
     }
 }
 
-async fn expect_client_leave(ws: &mut ServerWs, expected_chan: &str, expected_reason: &str) -> u64 {
+async fn expect_client_leave<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    expected_chan: &str,
+    expected_reason: &str,
+) -> u64 {
     match recv_client_frame(ws).await {
         ClientFrame::Leave(seq, chan, reason) => {
             assert_eq!(chan, expected_chan);
@@ -1149,13 +1164,11 @@ async fn loopback_ws_unauthenticated_rpc_error_and_success_forms() {
 async fn loopback_ws_keepalive_ping_at_15s_and_error_cleanup() {
     tokio::time::pause();
 
-    let listener = must(TcpListener::bind("127.0.0.1:0").await);
-    let addr = must(listener.local_addr());
-    let ws_url = format!("ws://{addr}/cryptpad_websocket");
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let ws_url = "ws://localhost/cryptpad_websocket";
 
     let server_task = tokio::spawn(async move {
-        let (stream, _) = must(listener.accept().await);
-        let mut ws = must(accept_async(stream).await);
+        let mut ws = must(accept_async(server_io).await);
         send_server_frame(
             &mut ws,
             &ServerFrame::Ident(String::new(), MY_UID.to_owned()),
@@ -1187,7 +1200,7 @@ async fn loopback_ws_keepalive_ping_at_15s_and_error_cleanup() {
         send_server_frame(&mut ws, &ServerFrame::Ack(bcast_seq)).await;
     });
 
-    let mut session = must(NetfluxSession::connect(&ws_url).await);
+    let mut session = must(NetfluxSession::connect_stream(ws_url, client_io).await);
     let started = tokio::time::Instant::now();
     let ack = must(session.broadcast(CHAN_ID, "wait_for_ping").await);
     assert!(ack.remote_messages_before_ack.is_empty());
@@ -1201,13 +1214,11 @@ async fn loopback_ws_keepalive_ping_at_15s_and_error_cleanup() {
 async fn loopback_ws_silent_server_triggers_90s_timeout() {
     tokio::time::pause();
 
-    let listener = must(TcpListener::bind("127.0.0.1:0").await);
-    let addr = must(listener.local_addr());
-    let ws_url = format!("ws://{addr}/cryptpad_websocket");
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let ws_url = "ws://localhost/cryptpad_websocket";
 
     let server_task = tokio::spawn(async move {
-        let (stream, _) = must(listener.accept().await);
-        let mut ws = must(accept_async(stream).await);
+        let mut ws = must(accept_async(server_io).await);
         send_server_frame(
             &mut ws,
             &ServerFrame::Ident(String::new(), MY_UID.to_owned()),
@@ -1223,7 +1234,7 @@ async fn loopback_ws_silent_server_triggers_90s_timeout() {
         }
     });
 
-    let mut session = must(NetfluxSession::connect(&ws_url).await);
+    let mut session = must(NetfluxSession::connect_stream(ws_url, client_io).await);
     let started = tokio::time::Instant::now();
     match session.broadcast(CHAN_ID, "silent_server").await {
         Err(NetfluxError::Timeout(_)) => {
@@ -1252,13 +1263,11 @@ async fn loopback_ws_silent_server_triggers_90s_timeout() {
 async fn loopback_ws_paused_session_over_90s_between_calls_succeeds() {
     tokio::time::pause();
 
-    let listener = must(TcpListener::bind("127.0.0.1:0").await);
-    let addr = must(listener.local_addr());
-    let ws_url = format!("ws://{addr}/cryptpad_websocket");
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let ws_url = "ws://localhost/cryptpad_websocket";
 
     let server_task = tokio::spawn(async move {
-        let (stream, _) = must(listener.accept().await);
-        let mut ws = must(accept_async(stream).await);
+        let mut ws = must(accept_async(server_io).await);
         send_server_frame(
             &mut ws,
             &ServerFrame::Ident(String::new(), MY_UID.to_owned()),
@@ -1273,7 +1282,7 @@ async fn loopback_ws_paused_session_over_90s_between_calls_succeeds() {
         send_server_frame(&mut ws, &ServerFrame::Ack(leave_seq)).await;
     });
 
-    let mut session = must(NetfluxSession::connect(&ws_url).await);
+    let mut session = must(NetfluxSession::connect_stream(ws_url, client_io).await);
 
     // Pause > 90s between caller operations on the reused session.
     tokio::time::advance(Duration::from_secs(120)).await;
@@ -1286,4 +1295,24 @@ async fn loopback_ws_paused_session_over_90s_between_calls_succeeds() {
     must(session.leave(CHAN_ID, "done").await);
 
     must(server_task.await);
+}
+
+#[test]
+fn rpc_reply_debug_redacts_session_cookie() {
+    let secret_cookie = "live-session-cookie-secret-987654";
+    let reply_with_cookie = RpcReply::Ok {
+        new_cookie: Some(secret_cookie.to_owned()),
+        payload: r#"{"ok":true}"#.to_owned(),
+    };
+    let dbg_with_cookie = format!("{reply_with_cookie:?}");
+    assert!(!dbg_with_cookie.contains(secret_cookie));
+    assert!(dbg_with_cookie.contains("[REDACTED]"));
+
+    let reply_no_cookie = RpcReply::Ok {
+        new_cookie: None,
+        payload: r#"{"ok":true}"#.to_owned(),
+    };
+    let dbg_no_cookie = format!("{reply_no_cookie:?}");
+    assert!(dbg_no_cookie.contains("None"));
+    assert!(!dbg_no_cookie.contains("[REDACTED]"));
 }

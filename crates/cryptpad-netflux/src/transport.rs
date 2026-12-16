@@ -7,10 +7,11 @@ use cryptpad_crypto::sign_detached;
 use cryptpad_encoding::encode_standard_b64;
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::{Map, Value, json};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async, connect_async};
 use tracing::debug;
 
 use crate::error::NetfluxError;
@@ -23,8 +24,6 @@ const MAX_OUTGOING_FRAMES_PER_SEC: usize = 100;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(1);
 const KEEPALIVE_PING_INTERVAL: Duration = Duration::from_secs(15);
 const IDLE_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(90);
-
-type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 struct JoinHandshake {
     members: Vec<String>,
@@ -83,9 +82,9 @@ pub struct BroadcastAck {
     pub remote_messages_before_ack: Vec<String>,
 }
 
-/// Active Netflux WebSocket session supporting `ws://` and `wss://` endpoints.
-pub struct NetfluxSession {
-    ws: WsStream,
+/// Active Netflux WebSocket session supporting `ws://`, `wss://`, and custom async byte streams.
+pub struct NetfluxSession<S = MaybeTlsStream<TcpStream>> {
+    ws: WebSocketStream<S>,
     my_uid: String,
     next_seq: u64,
     next_rpc_counter: u64,
@@ -107,6 +106,41 @@ impl NetfluxSession {
     /// [`NetfluxError::InvalidFrame`] on malformed wire JSON.
     pub async fn connect(ws_url: &str) -> Result<Self, NetfluxError> {
         let (ws, _response) = Box::pin(connect_async(ws_url)).await?;
+        Self::from_ws_stream(ws).await
+    }
+}
+
+impl<S> NetfluxSession<S> {
+    /// Returns this session's assigned Netflux peer ID from `IDENT`.
+    #[must_use]
+    pub fn my_uid(&self) -> &str {
+        &self.my_uid
+    }
+
+    /// Returns the discovered 16-character History Keeper peer ID, if a channel with the
+    /// History Keeper has been joined on this session.
+    #[must_use]
+    pub fn history_keeper_id(&self) -> Option<&str> {
+        self.history_keeper_id.as_deref()
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> NetfluxSession<S> {
+    /// Performs a client WebSocket handshake over an existing async stream `stream` and waits for
+    /// the server `IDENT` frame assigning this session's peer ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetfluxError::WebSocket`] if the WebSocket handshake fails,
+    /// [`NetfluxError::ConnectionClosed`] if the server closes before `IDENT`,
+    /// [`NetfluxError::Timeout`] if no frame arrives within 90 seconds, or
+    /// [`NetfluxError::InvalidFrame`] on malformed wire JSON.
+    pub async fn connect_stream(ws_url: &str, stream: S) -> Result<Self, NetfluxError> {
+        let (ws, _response) = Box::pin(client_async(ws_url, stream)).await?;
+        Self::from_ws_stream(ws).await
+    }
+
+    async fn from_ws_stream(ws: WebSocketStream<S>) -> Result<Self, NetfluxError> {
         let mut session = Self {
             ws,
             my_uid: String::new(),
@@ -139,19 +173,6 @@ impl NetfluxSession {
                 }
             }
         }
-    }
-
-    /// Returns this session's assigned Netflux peer ID from `IDENT`.
-    #[must_use]
-    pub fn my_uid(&self) -> &str {
-        &self.my_uid
-    }
-
-    /// Returns the discovered 16-character History Keeper peer ID, if a channel with the
-    /// History Keeper has been joined on this session.
-    #[must_use]
-    pub fn history_keeper_id(&self) -> Option<&str> {
-        self.history_keeper_id.as_deref()
     }
 
     /// Joins `channel`, identifies the 16-character History Keeper peer, requests full history

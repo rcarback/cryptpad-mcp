@@ -7,9 +7,11 @@ license.workspace = true
 
 [dependencies]
 crypto_secretbox = { workspace = true }
-cryptpad-encoding = { path = "../cryptpad-encoding" }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+cryptpad-encoding = { path = "../cryptpad-encoding" }
 
 [lints]
 workspace = true

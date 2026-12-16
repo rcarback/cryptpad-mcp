@@ -3,6 +3,8 @@
 //! Mirrors `CryptPad/Netflux.lean` 1-to-1 so `cryptpad-verify` can differentially test
 //! transitions directly against the Lean 4 executable model.
 
+use core::fmt;
+
 use crate::frames::HistoryKeeperMsg;
 
 /// Error code produced when an authenticated RPC exhausts its `NO_COOKIE` retry budget.
@@ -175,7 +177,8 @@ pub struct RpcCallState {
 /// Classification of a raw RPC reply from the History Keeper.
 ///
 /// Mirrors `CryptPad.Netflux.RpcReply` in `CryptPad/Netflux.lean`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Implements a redacted [`fmt::Debug`] so refreshed session cookies are never logged.
+#[derive(Clone, PartialEq, Eq)]
 pub enum RpcReply {
     /// Server accepted the RPC and returned an optional refreshed cookie plus payload.
     Ok {
@@ -188,6 +191,23 @@ pub enum RpcReply {
     NoCookie,
     /// Server rejected the RPC with another error code.
     Error(String),
+}
+
+impl fmt::Debug for RpcReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ok {
+                new_cookie,
+                payload,
+            } => f
+                .debug_struct("Ok")
+                .field("new_cookie", &new_cookie.as_ref().map(|_| "[REDACTED]"))
+                .field("payload", payload)
+                .finish(),
+            Self::NoCookie => f.write_str("NoCookie"),
+            Self::Error(code) => f.debug_tuple("Error").field(code).finish(),
+        }
+    }
 }
 
 /// Next step returned by [`RpcCallState::handle_reply`].

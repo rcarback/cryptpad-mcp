@@ -4,7 +4,7 @@ use std::process::Stdio;
 
 use cryptpad_mcp::handle_jsonrpc_line;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::Command;
 
 fn must<T, E: std::fmt::Debug>(res: Result<T, E>) -> T {
@@ -332,6 +332,12 @@ async fn stdio_binary_smoke_test_speaks_pure_jsonrpc_on_stdout() {
 
     let mut stdin = must_some(child.stdin.take(), "child stdin");
     let stdout = must_some(child.stdout.take(), "child stdout");
+    let mut stderr = must_some(child.stderr.take(), "child stderr");
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        let _ = must(stderr.read_to_string(&mut buf).await);
+        buf
+    });
 
     let req1 = json!({
         "jsonrpc": "2.0",
@@ -370,6 +376,11 @@ async fn stdio_binary_smoke_test_speaks_pure_jsonrpc_on_stdout() {
 
     let status = must(child.wait().await);
     assert!(status.success(), "cryptpad-mcp exited with {status}");
+    let stderr_output = must(stderr_task.await);
+    assert!(
+        stderr_output.contains("cryptpad-mcp stdio server started"),
+        "expected startup log on stderr, got: {stderr_output}"
+    );
     assert_eq!(
         responses.len(),
         2,

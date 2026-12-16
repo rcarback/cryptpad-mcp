@@ -1,5 +1,7 @@
 //! Deterministic test vectors and error-path tests for `cryptpad-blob`.
 
+use crypto_secretbox::aead::{Aead as _, KeyInit as _};
+use crypto_secretbox::{Nonce, XSalsa20Poly1305};
 use cryptpad_blob::{
     BlobError, CIPHER_CHUNK_LEN, ChunkNonce, MAX_METADATA_BOX_LEN, PLAIN_CHUNK_LEN,
     compute_encrypted_size, decrypt_blob, encrypt_blob_chunks,
@@ -274,4 +276,43 @@ fn error_nonce_overflow() {
     assert_eq!(nonce.increment(), Err(BlobError::NonceOverflow));
     // Nonce must remain unchanged after overflow error.
     assert_eq!(nonce.as_bytes(), &[0xFF; 24]);
+}
+
+#[test]
+fn error_invalid_metadata_json() {
+    let Some(key) = section_11_3_key() else {
+        return;
+    };
+    let cipher = XSalsa20Poly1305::new((&key).into());
+    let nonce = ChunkNonce::zero();
+    let Some(meta_box) =
+        must_ok(cipher.encrypt(Nonce::from_slice(nonce.as_bytes()), b"{not json".as_slice()))
+    else {
+        return;
+    };
+    let Some(meta_len) = must_ok(u16::try_from(meta_box.len())) else {
+        return;
+    };
+
+    let mut blob = Vec::with_capacity(2 + meta_box.len());
+    blob.extend_from_slice(&meta_len.to_be_bytes());
+    blob.extend_from_slice(&meta_box);
+
+    match decrypt_blob(&blob, &key) {
+        Err(BlobError::InvalidMetadataJson(msg)) => assert!(!msg.is_empty()),
+        Ok(_)
+        | Err(
+            BlobError::TruncatedPrefix
+            | BlobError::TruncatedMetadata { .. }
+            | BlobError::EncryptionFailed
+            | BlobError::DecryptionFailed
+            | BlobError::MetadataTooLarge { .. }
+            | BlobError::NonceOverflow,
+        ) => {
+            assert_eq!(
+                "unexpected result",
+                "Err(BlobError::InvalidMetadataJson(_))"
+            );
+        }
+    }
 }
