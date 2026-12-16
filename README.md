@@ -73,7 +73,7 @@ It sends `tracing` logs to `stderr`.
 | --- | --- | --- |
 | `cryptpad_read_pad` | `url`, optional `password` | JSON object with `app`, `channel`, `head_msg_hash`, `read_only`, `content_text`, and `raw_json` |
 | `cryptpad_write_pad` | `url`, `content`, optional `password`, optional `max_retries` | JSON object with the committed head hash and updated content. Rejects `/view/` links |
-| `cryptpad_list_drive` | `origin`, `username`, `password`, optional `custom_salt` | JSON array of CryptDrive entries (`id`, `title`, `channel`, `href`, `read_only`) |
+| `cryptpad_list_drive` | `drive_url` (and optional `password`), or `origin`, `username`, `password`, and optional `custom_salt` | JSON array of CryptDrive entries (`id`, `title`, `channel`, `href`, `read_only`) |
 | `cryptpad_download_blob` | `file_url`, `output_path`, optional `password` | Writes decrypted bytes to `output_path` and returns metadata JSON |
 | `cryptpad_upload_blob` | `origin`, `username`, `password`, `input_path`, `mime_type`, optional `custom_salt`, optional `file_password` | Uploads encrypted chunks and returns the new v2 file link |
 

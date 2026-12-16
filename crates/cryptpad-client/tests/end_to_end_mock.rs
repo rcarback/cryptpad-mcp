@@ -1579,6 +1579,44 @@ fn encrypt_pipe_href(key: &[u8; 32], nonce: [u8; 24], plain: &str) -> String {
     )
 }
 
+fn build_href_key_drive_doc(
+    drive_keys: &EditKeys,
+    plain_href_crypt: &str,
+    plain_secondary: &str,
+    plain_crypt: &str,
+    ro_fallback: &str,
+) -> String {
+    let wrong_key = [0xEE_u8; 32];
+    sortify_json(&json!({
+        "filesData": {
+            "5": {
+                "channel": "05050505050505050505050505050505",
+                "href": encrypt_pipe_href(&drive_keys.href_crypt_key(), [0x60_u8; 24], plain_href_crypt),
+                "roHref": ro_fallback,
+                "title": "Upstream Href Crypt Key Pad"
+            },
+            "10": {
+                "channel": "11111111111111111111111111111111",
+                "href": encrypt_pipe_href(&drive_keys.secondary_key, [0x61_u8; 24], plain_secondary),
+                "roHref": ro_fallback,
+                "title": "Secondary Key Pad"
+            },
+            "20": {
+                "channel": "22222222222222222222222222222222",
+                "href": encrypt_pipe_href(&drive_keys.view.crypt_key, [0x62_u8; 24], plain_crypt),
+                "roHref": ro_fallback,
+                "title": "Crypt Key Pad"
+            },
+            "30": {
+                "channel": "33333333333333333333333333333333",
+                "href": encrypt_pipe_href(&wrong_key, [0x63_u8; 24], plain_secondary),
+                "roHref": ro_fallback,
+                "title": "Undecryptable Pad"
+            }
+        }
+    }))
+}
+
 #[tokio::test]
 async fn list_drive_decrypts_secondary_key_href_before_crypt_key() {
     let account = must(derive_account("bob", "secondary-key-test-pw", ""));
@@ -1599,33 +1637,18 @@ async fn list_drive_decrypts_secondary_key_href_before_crypt_key() {
     login_block_bytes.extend_from_slice(&block_nonce);
     login_block_bytes.extend_from_slice(&block_ct);
 
+    let plain_href_crypt = "/pad/#/2/pad/edit/BBECAwQFBgcICQoLDA0ODxAR/";
     let plain_secondary = "/code/#/2/code/edit/AAECAwQFBgcICQoLDA0ODxAR/";
     let plain_crypt = "/pad/#/2/pad/edit/AAECAwQFBgcICQoLDA0ODxAR/";
     let ro_fallback = "/code/#/2/code/view/lZ9tqs8M5hIZh9JJElHc9VDJX2Am+TodlqD0FkyxxkI/";
-    let wrong_key = [0xEE_u8; 32];
 
-    let drive_doc = sortify_json(&json!({
-        "filesData": {
-            "10": {
-                "channel": "11111111111111111111111111111111",
-                "href": encrypt_pipe_href(&drive_keys.secondary_key, [0x61_u8; 24], plain_secondary),
-                "roHref": ro_fallback,
-                "title": "Secondary Key Pad"
-            },
-            "20": {
-                "channel": "22222222222222222222222222222222",
-                "href": encrypt_pipe_href(&drive_keys.view.crypt_key, [0x62_u8; 24], plain_crypt),
-                "roHref": ro_fallback,
-                "title": "Crypt Key Pad"
-            },
-            "30": {
-                "channel": "33333333333333333333333333333333",
-                "href": encrypt_pipe_href(&wrong_key, [0x63_u8; 24], plain_secondary),
-                "roHref": ro_fallback,
-                "title": "Undecryptable Pad"
-            }
-        }
-    }));
+    let drive_doc = build_href_key_drive_doc(
+        &drive_keys,
+        plain_href_crypt,
+        plain_secondary,
+        plain_crypt,
+        ro_fallback,
+    );
     let (_drive_state, drive_wire) = encrypt_chain_doc(&drive_keys, &drive_doc);
 
     let state = Arc::new(Mutex::new(MockServerState::new()));
@@ -1652,37 +1675,53 @@ async fn list_drive_decrypts_secondary_key_href_before_crypt_key() {
             .list_drive(&origin, "bob", "secondary-key-test-pw", "")
             .await,
     );
-    assert_eq!(items.len(), 3);
-    assert_eq!(
-        items.first(),
-        Some(&DriveItem {
-            id: "10".to_owned(),
-            title: "Secondary Key Pad".to_owned(),
-            channel: "11111111111111111111111111111111".to_owned(),
-            href: Some(plain_secondary.to_owned()),
-            read_only: false,
-        })
-    );
-    assert_eq!(
-        items.get(1),
-        Some(&DriveItem {
-            id: "20".to_owned(),
-            title: "Crypt Key Pad".to_owned(),
-            channel: "22222222222222222222222222222222".to_owned(),
-            href: Some(plain_crypt.to_owned()),
-            read_only: false,
-        })
-    );
-    assert_eq!(
-        items.get(2),
-        Some(&DriveItem {
-            id: "30".to_owned(),
-            title: "Undecryptable Pad".to_owned(),
-            channel: "33333333333333333333333333333333".to_owned(),
-            href: Some(ro_fallback.to_owned()),
-            read_only: true,
-        })
-    );
+    let direct_url = format!("{origin}/drive/#/2/drive/edit/{drive_key_str}/");
+    let direct_items = must(client.list_drive_url(&direct_url, None).await);
+    assert_eq!(items, direct_items);
+
+    let expected = [
+        (
+            "5",
+            "Upstream Href Crypt Key Pad",
+            "05050505050505050505050505050505",
+            plain_href_crypt,
+            false,
+        ),
+        (
+            "10",
+            "Secondary Key Pad",
+            "11111111111111111111111111111111",
+            plain_secondary,
+            false,
+        ),
+        (
+            "20",
+            "Crypt Key Pad",
+            "22222222222222222222222222222222",
+            plain_crypt,
+            false,
+        ),
+        (
+            "30",
+            "Undecryptable Pad",
+            "33333333333333333333333333333333",
+            ro_fallback,
+            true,
+        ),
+    ];
+    assert_eq!(items.len(), expected.len());
+    for (idx, (id, title, channel, href, read_only)) in expected.into_iter().enumerate() {
+        assert_eq!(
+            items.get(idx),
+            Some(&DriveItem {
+                id: id.to_owned(),
+                title: title.to_owned(),
+                channel: channel.to_owned(),
+                href: Some(href.to_owned()),
+                read_only,
+            })
+        );
+    }
 
     server_handle.abort();
 }

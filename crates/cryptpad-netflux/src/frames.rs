@@ -323,7 +323,10 @@ impl HistoryKeeperMsg {
         }
 
         let channel = require_str(obj.get("channel"), "metadata channel")?;
-        let txid = require_u64_flexible(obj.get("txid"), "metadata txid")?;
+        let txid = match obj.get("txid") {
+            Some(v) => require_u64_flexible(Some(v), "metadata txid")?,
+            None => default_error_txid,
+        };
         let validate_key = match obj.get("validateKey") {
             Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
             Some(Value::String(_) | Value::Null | Value::Bool(false)) | None => None,

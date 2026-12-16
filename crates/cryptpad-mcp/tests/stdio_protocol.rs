@@ -119,7 +119,7 @@ async fn tools_list_returns_all_five_tools_with_valid_schemas() {
     let expected: [(&str, &[&str]); 5] = [
         ("cryptpad_read_pad", &["url"]),
         ("cryptpad_write_pad", &["url", "content"]),
-        ("cryptpad_list_drive", &["origin", "username", "password"]),
+        ("cryptpad_list_drive", &[]),
         ("cryptpad_download_blob", &["file_url", "output_path"]),
         (
             "cryptpad_upload_blob",

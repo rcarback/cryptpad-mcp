@@ -77,13 +77,13 @@ Workflow rules:
 
 ### `cryptpad_list_drive`
 
-Decrypt an account login block and list entries from the user's CryptDrive.
+List entries from a CryptDrive or shared folder using either a direct capability link (`drive_url`) or account credentials.
 
-- Required: `origin` (such as `https://cryptpad.fr`), `username`, `password`
-- Optional: `custom_salt` (default `""`). Set this when the CryptPad instance configures a custom login salt.
+- Direct link mode: `drive_url` (such as `https://cryptpad.fr/drive/#/2/drive/edit/...`), optional `password` (for `/p/` links).
+- Account login mode: `origin` (such as `https://cryptpad.fr`), `username`, `password`, optional `custom_salt` (default `""`). Set `custom_salt` when the CryptPad instance configures a custom login salt.
 - Returns a JSON array of `{ "id", "title", "channel", "href", "read_only" }`
 
-If an account has multifactor authentication enabled, the server returns an MFA error because headless login cannot complete interactive TOTP prompts.
+If an account has multifactor authentication enabled, account login mode returns an MFA error because headless login cannot complete interactive TOTP prompts. Use a shared Drive `drive_url` instead.
 
 ### `cryptpad_download_blob`
 

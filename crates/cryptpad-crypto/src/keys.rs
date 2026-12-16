@@ -57,6 +57,21 @@ pub struct EditKeys {
     pub secondary_key: [u8; 32],
 }
 
+impl EditKeys {
+    /// Derives the 32-byte `XSalsa20Poly1305` key used by `CryptPad`'s `UserObject` to encrypt
+    /// and decrypt `href` entries inside a `CryptDrive` or shared folder.
+    ///
+    /// Upstream `UserObject.createCryptor(secondaryKey)` passes the base64 `secondaryKey` string
+    /// into `Crypto.createEncryptor(str)` -> `Crypto.parseKey(str)`, which computes
+    /// `SHA-512(secondary_key)[0..32]`.
+    #[must_use]
+    pub fn href_crypt_key(&self) -> [u8; 32] {
+        let digest: [u8; 64] = Sha512::digest(self.secondary_key).into();
+        let (href_key, _) = split_64_into_32_32(&digest);
+        href_key
+    }
+}
+
 impl fmt::Debug for EditKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EditKeys")
