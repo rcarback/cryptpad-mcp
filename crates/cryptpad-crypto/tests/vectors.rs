@@ -516,3 +516,87 @@ fn test_debug_redacts_secrets() {
     let dec_dbg = format!("{dec:?}");
     assert!(!dec_dbg.contains("super-secret-plaintext"));
 }
+
+fn assert_invalid_url<T: core::fmt::Debug>(res: Result<T, CryptoError>) -> Option<CryptoError> {
+    match res {
+        Err(err @ CryptoError::InvalidUrl(_)) => Some(err),
+        other => {
+            assert_eq!(format!("{other:?}"), "Err(InvalidUrl(..))");
+            None
+        }
+    }
+}
+
+#[test]
+fn test_malformed_url_errors_redact_fragment_segments() {
+    let secret = "SECRETKEY123456789012345";
+
+    let pad_cases = [
+        format!("/code/#/2/edit/{secret}/"),
+        format!("/code/#/2/edit/{secret}/p/"),
+        format!("/code/#/{secret}/code/edit/AAECAwQFBgcICQoLDA0ODxAR/"),
+    ];
+    for url in &pad_cases {
+        let Some(err) = assert_invalid_url(parse_pad_url(url)) else {
+            return;
+        };
+        assert!(!err.to_string().contains(secret));
+        assert!(!format!("{err:?}").contains(secret));
+    }
+
+    let file_cases = [
+        format!("/file/#/2/{secret}/"),
+        format!("/file/#/2/{secret}/p/"),
+        format!("/file/#/{secret}/file/AAECAwQFBgcICQoLDA0ODxAR/"),
+    ];
+    for url in &file_cases {
+        let Some(err) = assert_invalid_url(parse_file_url(url)) else {
+            return;
+        };
+        assert!(!err.to_string().contains(secret));
+        assert!(!format!("{err:?}").contains(secret));
+    }
+}
+
+#[test]
+fn test_bare_v1_hash_and_relative_prefix_validation() {
+    // Bare v1 User_hash must classify as UnsupportedVersion(1), matching /drive/#/1/...
+    assert_eq!(
+        parse_pad_url("/1/drive/edit/AAECAwQFBgcICQoLDA0ODxAR/"),
+        Err(CryptoError::UnsupportedVersion(1))
+    );
+    assert_eq!(
+        parse_file_url("/1/file/AAECAwQFBgcICQoLDA0ODxAR/"),
+        Err(CryptoError::UnsupportedVersion(1))
+    );
+
+    // Empty pre-'#' prefix is allowed as a relative hash URL.
+    let Some(parsed_empty_prefix) =
+        must_ok(parse_pad_url("#/2/code/edit/AAECAwQFBgcICQoLDA0ODxAR/"))
+    else {
+        return;
+    };
+    assert_eq!(parsed_empty_prefix.origin, "");
+    assert_eq!(parsed_empty_prefix.app, "code");
+
+    // Non-path and protocol-relative pre-'#' prefixes must be rejected.
+    let invalid_pad_prefixes = [
+        "javascript:x#/2/code/edit/AAECAwQFBgcICQoLDA0ODxAR/",
+        "//evil.example/#/2/code/edit/AAECAwQFBgcICQoLDA0ODxAR/",
+    ];
+    for url in invalid_pad_prefixes {
+        if assert_invalid_url(parse_pad_url(url)).is_none() {
+            return;
+        }
+    }
+
+    let invalid_file_prefixes = [
+        "javascript:x#/2/file/AAECAwQFBgcICQoLDA0ODxAR/",
+        "//evil.example/#/2/file/AAECAwQFBgcICQoLDA0ODxAR/",
+    ];
+    for url in invalid_file_prefixes {
+        if assert_invalid_url(parse_file_url(url)).is_none() {
+            return;
+        }
+    }
+}

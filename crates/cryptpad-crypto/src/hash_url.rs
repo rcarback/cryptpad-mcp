@@ -91,22 +91,25 @@ pub fn parse_pad_url(raw: &str) -> Result<ParsedPadUrl, CryptoError> {
     let (origin, fragment) = split_origin_and_fragment(raw)?;
     let segments = split_v2_fragment(fragment)?;
 
-    let (Some(&version_str), Some(&app), Some(&mode_str), Some(&key_str)) = (
-        segments.first(),
-        segments.get(1),
-        segments.get(2),
-        segments.get(3),
-    ) else {
+    let Some(&version_str) = segments.first() else {
         return Err(CryptoError::InvalidUrl(
             "pad URL fragment requires /<version>/<app>/<mode>/<key>/".to_owned(),
         ));
     };
-    let tail = segments.get(4..).unwrap_or_default();
 
     let version = parse_version(version_str)?;
     if version != 2 {
         return Err(CryptoError::UnsupportedVersion(version));
     }
+
+    let (Some(&app), Some(&mode_str), Some(&key_str)) =
+        (segments.get(1), segments.get(2), segments.get(3))
+    else {
+        return Err(CryptoError::InvalidUrl(
+            "pad URL fragment requires /<version>/<app>/<mode>/<key>/".to_owned(),
+        ));
+    };
+    let tail = segments.get(4..).unwrap_or_default();
 
     if app.is_empty() {
         return Err(CryptoError::InvalidUrl(
@@ -119,9 +122,9 @@ pub fn parse_pad_url(raw: &str) -> Result<ParsedPadUrl, CryptoError> {
     } else if mode_str == "view" {
         PadMode::View
     } else {
-        return Err(CryptoError::InvalidUrl(format!(
-            "unknown pad mode '{mode_str}'"
-        )));
+        return Err(CryptoError::InvalidUrl(
+            "unknown pad mode; expected 'edit' or 'view'".to_owned(),
+        ));
     };
 
     if key_str.is_empty() {
@@ -157,24 +160,28 @@ pub fn parse_file_url(raw: &str) -> Result<ParsedFileUrl, CryptoError> {
     let (origin, fragment) = split_origin_and_fragment(raw)?;
     let segments = split_v2_fragment(fragment)?;
 
-    let (Some(&version_str), Some(&kind), Some(&key_str)) =
-        (segments.first(), segments.get(1), segments.get(2))
-    else {
+    let Some(&version_str) = segments.first() else {
         return Err(CryptoError::InvalidUrl(
             "file URL fragment requires /<version>/file/<key>/".to_owned(),
         ));
     };
-    let tail = segments.get(3..).unwrap_or_default();
 
     let version = parse_version(version_str)?;
     if version != 2 {
         return Err(CryptoError::UnsupportedVersion(version));
     }
 
+    let (Some(&kind), Some(&key_str)) = (segments.get(1), segments.get(2)) else {
+        return Err(CryptoError::InvalidUrl(
+            "file URL fragment requires /<version>/file/<key>/".to_owned(),
+        ));
+    };
+    let tail = segments.get(3..).unwrap_or_default();
+
     if kind != "file" {
-        return Err(CryptoError::InvalidUrl(format!(
-            "expected 'file' fragment kind, got '{kind}'"
-        )));
+        return Err(CryptoError::InvalidUrl(
+            "expected 'file' fragment kind".to_owned(),
+        ));
     }
 
     if key_str.is_empty() {
@@ -227,9 +234,9 @@ fn split_origin_and_fragment(raw: &str) -> Result<(String, &str), CryptoError> {
             .map_err(|err| CryptoError::InvalidUrl(format!("failed to parse URL: {err}")))?;
         let scheme = parsed.scheme();
         if scheme != "http" && scheme != "https" {
-            return Err(CryptoError::InvalidUrl(format!(
-                "unsupported URL scheme '{scheme}'"
-            )));
+            return Err(CryptoError::InvalidUrl(
+                "unsupported URL scheme; expected 'http' or 'https'".to_owned(),
+            ));
         }
         let origin = parsed.origin().ascii_serialization();
         let Some((_, fragment)) = raw.split_once('#') else {
@@ -238,15 +245,31 @@ fn split_origin_and_fragment(raw: &str) -> Result<(String, &str), CryptoError> {
             ));
         };
         Ok((origin, fragment))
-    } else if let Some((_, fragment)) = raw.split_once('#') {
+    } else if let Some((prefix, fragment)) = raw.split_once('#') {
+        if !prefix.is_empty() && (!prefix.starts_with('/') || prefix.starts_with("//")) {
+            return Err(CryptoError::InvalidUrl(
+                "relative URL prefix before '#' must be empty or start with a single '/'"
+                    .to_owned(),
+            ));
+        }
         Ok((String::new(), fragment))
-    } else if raw.starts_with("/2/") {
+    } else if is_bare_versioned_hash(raw) {
         Ok((String::new(), raw))
     } else {
         Err(CryptoError::InvalidUrl(
             "relative URL is missing '#' fragment".to_owned(),
         ))
     }
+}
+
+fn is_bare_versioned_hash(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix('/') else {
+        return false;
+    };
+    let Some((version_seg, _)) = rest.split_once('/') else {
+        return false;
+    };
+    !version_seg.is_empty() && version_seg.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn split_v2_fragment(fragment: &str) -> Result<Vec<&str>, CryptoError> {
@@ -264,5 +287,5 @@ fn split_v2_fragment(fragment: &str) -> Result<Vec<&str>, CryptoError> {
 
 fn parse_version(raw: &str) -> Result<u8, CryptoError> {
     raw.parse::<u8>()
-        .map_err(|_| CryptoError::InvalidUrl(format!("invalid version segment '{raw}'")))
+        .map_err(|_| CryptoError::InvalidUrl("invalid version segment".to_owned()))
 }
