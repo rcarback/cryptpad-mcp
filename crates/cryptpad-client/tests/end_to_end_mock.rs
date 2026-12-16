@@ -6,7 +6,10 @@ use std::sync::Arc;
 use crypto_secretbox::aead::{Aead as _, KeyInit as _};
 use crypto_secretbox::{Nonce, XSalsa20Poly1305};
 use cryptpad_blob::PLAIN_CHUNK_LEN;
-use cryptpad_chainpad::{ChainState, Message, build_next_messages, replay_history};
+use cryptpad_chainpad::{
+    ChainState, Message, MessageType, WriteOutcome, build_next_messages, replay_history,
+    try_optimistic_write,
+};
 use cryptpad_client::{ClientError, CryptPadClient, DriveItem, PadDocument, resolve_drive_href};
 use cryptpad_crypto::{
     CryptoError, EditKeys, block_url_path, decrypt_wire, derive_account, derive_edit2,
@@ -71,15 +74,26 @@ async fn recv_client_frame(ws: &mut ServerWs) -> Option<ClientFrame> {
     }
 }
 
+enum BroadcastAction {
+    AcceptNormal,
+    RejectWithPeer(String),
+    DeliverStalePeerAndCommitClient(String),
+    DeliverStalePeerAndDropClient(String),
+    DeliverStalePeerAndReplaceWith {
+        delivered_stale_wire: String,
+        committed_winner_wire: String,
+    },
+}
+
 struct MockChannel {
     validate_key_b64: String,
     history: Vec<String>,
-    inject_before_next_ack: Vec<String>,
+    broadcast_actions: Vec<BroadcastAction>,
 }
 
 struct MockServerState {
     channels: HashMap<String, MockChannel>,
-    http_get_routes: HashMap<String, Vec<u8>>,
+    http_get_routes: HashMap<String, (u16, Vec<u8>)>,
     pending_auth: HashMap<String, (String, [u8; 32], String)>,
     upload_cookies: HashMap<String, (String, usize, [u8; 32])>,
     uploaded_blobs: HashMap<String, Vec<u8>>,
@@ -168,13 +182,34 @@ async fn handle_ws_connection(mut ws: ServerWs, state: Arc<Mutex<MockServerState
                         let mut guard = state.lock().await;
                         guard.broadcast_count += 1;
                         if let Some(ch) = guard.channels.get_mut(&target) {
-                            if ch.inject_before_next_ack.is_empty() {
-                                ch.history.push(payload);
-                                None
+                            let action = if ch.broadcast_actions.is_empty() {
+                                BroadcastAction::AcceptNormal
                             } else {
-                                let msg = ch.inject_before_next_ack.remove(0);
-                                ch.history.push(msg.clone());
-                                Some(msg)
+                                ch.broadcast_actions.remove(0)
+                            };
+                            match action {
+                                BroadcastAction::AcceptNormal => {
+                                    ch.history.push(payload);
+                                    None
+                                }
+                                BroadcastAction::RejectWithPeer(peer_wire) => {
+                                    ch.history.push(peer_wire.clone());
+                                    Some(peer_wire)
+                                }
+                                BroadcastAction::DeliverStalePeerAndCommitClient(stale_wire) => {
+                                    ch.history.push(payload);
+                                    Some(stale_wire)
+                                }
+                                BroadcastAction::DeliverStalePeerAndDropClient(stale_wire) => {
+                                    Some(stale_wire)
+                                }
+                                BroadcastAction::DeliverStalePeerAndReplaceWith {
+                                    delivered_stale_wire,
+                                    committed_winner_wire,
+                                } => {
+                                    ch.history.push(committed_winner_wire);
+                                    Some(delivered_stale_wire)
+                                }
                             }
                         } else {
                             None
@@ -347,17 +382,19 @@ async fn handle_http_connection(mut stream: TcpStream, state: Arc<Mutex<MockServ
     };
 
     if req.method == "GET" {
-        let maybe_bytes = {
+        let maybe_resp = {
             let guard = state.lock().await;
-            guard
-                .http_get_routes
-                .get(&req.path)
-                .cloned()
-                .or_else(|| guard.uploaded_blobs.get(&req.path).cloned())
+            guard.http_get_routes.get(&req.path).cloned().or_else(|| {
+                guard
+                    .uploaded_blobs
+                    .get(&req.path)
+                    .cloned()
+                    .map(|b| (200, b))
+            })
         };
-        match maybe_bytes {
-            Some(bytes) => {
-                write_http_response(&mut stream, 200, "application/octet-stream", &bytes).await;
+        match maybe_resp {
+            Some((status, bytes)) => {
+                write_http_response(&mut stream, status, "application/octet-stream", &bytes).await;
             }
             None => {
                 write_http_response(&mut stream, 404, "text/plain", b"not found").await;
@@ -547,7 +584,7 @@ async fn read_and_write_code_pad_preserves_metadata_sortify_and_utf16() {
             MockChannel {
                 validate_key_b64: encode_standard_b64(&edit_keys.validate_key),
                 history: vec![initial_wire],
-                inject_before_next_ack: Vec::new(),
+                broadcast_actions: Vec::new(),
             },
         );
     }
@@ -737,7 +774,7 @@ async fn write_pad_concurrent_race_rebases_and_retries() {
             MockChannel {
                 validate_key_b64: encode_standard_b64(&edit_keys.validate_key),
                 history: vec![wire0.clone()],
-                inject_before_next_ack: vec![peer_wire_enc.clone()],
+                broadcast_actions: vec![BroadcastAction::RejectWithPeer(peer_wire_enc.clone())],
             },
         );
     }
@@ -812,7 +849,7 @@ async fn write_pad_concurrent_race_exhausted_returns_conflict() {
             MockChannel {
                 validate_key_b64: encode_standard_b64(&edit_keys.validate_key),
                 history: vec![wire0],
-                inject_before_next_ack: vec![peer_wire_enc],
+                broadcast_actions: vec![BroadcastAction::RejectWithPeer(peer_wire_enc)],
             },
         );
     }
@@ -905,6 +942,31 @@ fn resolve_drive_href_handles_plaintext_encrypted_and_ro_fallback() {
         Some((plain_edit.to_owned(), false))
     );
 
+    // Format 3: signed wire envelope decoded via decrypt_wire fallback.
+    let wire_keys = must(derive_edit2(&encode_hash_b64(&SEED_11_1), None));
+    let enc_wire = must(encrypt_wire(plain_edit, &wire_keys));
+    assert!(!enc_wire.contains('#'));
+    assert_eq!(
+        resolve_drive_href(
+            Some(&enc_wire),
+            Some(ro_view),
+            Some(&wire_keys.view.crypt_key)
+        ),
+        Some((plain_edit.to_owned(), false))
+    );
+
+    // Format 4: checkpoint-prefixed wire envelope containing '|' must fall through to decrypt_wire.
+    let enc_cp_wire = format!("cp|AAAA|{enc_wire}");
+    assert!(!enc_cp_wire.contains('#'));
+    assert_eq!(
+        resolve_drive_href(
+            Some(&enc_cp_wire),
+            Some(ro_view),
+            Some(&wire_keys.view.crypt_key)
+        ),
+        Some((plain_edit.to_owned(), false))
+    );
+
     // Missing href falls back to roHref; both missing returns None.
     assert_eq!(
         resolve_drive_href(None, Some(ro_view), Some(&drive_key)),
@@ -981,14 +1043,16 @@ fn populate_blob_and_drive_fixture(
 
     let _ = guard
         .http_get_routes
-        .insert(blob_path.to_owned(), blob_bytes);
-    let _ = guard.http_get_routes.insert(login_path, login_block_bytes);
+        .insert(blob_path.to_owned(), (200, blob_bytes));
+    let _ = guard
+        .http_get_routes
+        .insert(login_path, (200, login_block_bytes));
     let _ = guard.channels.insert(
         drive_keys.view.channel.0,
         MockChannel {
             validate_key_b64: encode_standard_b64(&drive_keys.validate_key),
             history: vec![drive_wire],
-            inject_before_next_ack: Vec::new(),
+            broadcast_actions: Vec::new(),
         },
     );
 }
@@ -1015,6 +1079,15 @@ async fn download_blob_and_list_drive_against_unified_mock_server() {
         json!({"name": "hello.txt", "type": "text/plain"})
     );
     assert_eq!(blob.content, b"Hello CryptPad!\n");
+
+    // Non-/p/ file URL must ignore any supplied password instead of deriving the wrong key.
+    let blob_with_unused_pw = must(
+        client
+            .download_blob(&file_url, Some("ignored-ambient-password"))
+            .await,
+    );
+    assert_eq!(blob_with_unused_pw.metadata, blob.metadata);
+    assert_eq!(blob_with_unused_pw.content, blob.content);
 
     let items: Vec<DriveItem> = must(
         client
@@ -1135,4 +1208,581 @@ fn debug_formatting_redacts_secrets_and_plaintext() {
     assert!(!item_dbg.contains("Secret Roadmap"));
     assert!(!item_dbg.contains("AAECAwQFBgcICQoLDA0ODxAR"));
     assert!(item_dbg.contains("[REDACTED]"));
+}
+
+fn build_channel_with_n_patches(edit_keys: &EditKeys, count: usize) -> (ChainState, Vec<String>) {
+    let mut state = ChainState::genesis();
+    let mut history = Vec::with_capacity(count);
+    for idx in 0..count {
+        let doc = sortify_json(&json!({
+            "content": format!("v{idx}"),
+            "highlightMode": "gfm",
+            "metadata": {"title": "Original"}
+        }));
+        let msgs = must(build_next_messages(&state, &doc));
+        assert_eq!(msgs.len(), 1);
+        let msg = must_some(msgs.first(), "patch message");
+        let wire_plain = must(msg.to_wire_string());
+        let wire_enc = must(encrypt_wire(&wire_plain, edit_keys));
+        state = match must(try_optimistic_write(&state, msg)) {
+            WriteOutcome::Accepted(next) => next,
+            WriteOutcome::StaleHead { .. } => unreachable!("fresh chain must accept patch"),
+        };
+        history.push(wire_enc);
+    }
+    (state, history)
+}
+
+fn replay_encrypted_history(edit_keys: &EditKeys, history: &[String]) -> ChainState {
+    let mut plaintexts = Vec::with_capacity(history.len());
+    for wire in history {
+        let dec = must(decrypt_wire(
+            wire,
+            &edit_keys.view.crypt_key,
+            Some(&edit_keys.validate_key),
+        ));
+        plaintexts.push(dec.plaintext);
+    }
+    must(replay_history(&plaintexts))
+}
+
+#[tokio::test]
+async fn write_pad_checkpoint_patch_batch_rebases_on_mid_batch_peer_race() {
+    let edit_key_str = encode_hash_b64(&SEED_11_1);
+    let edit_keys = must(derive_edit2(&edit_key_str, None));
+    let chan_id = edit_keys.view.channel.0.clone();
+
+    let (state49, history49) = build_channel_with_n_patches(&edit_keys, 49);
+    assert_eq!(state49.patch_count, 49);
+
+    let target_doc = sortify_json(&json!({
+        "content": "after-checkpoint",
+        "highlightMode": "gfm",
+        "metadata": {"title": "Original"}
+    }));
+    let batch = must(build_next_messages(&state49, &target_doc));
+    assert_eq!(batch.len(), 2);
+    let cp_msg = must_some(batch.first(), "checkpoint message");
+    let patch_msg = must_some(batch.get(1), "patch message");
+    assert_eq!(cp_msg.msg_type, MessageType::Checkpoint);
+    assert_eq!(patch_msg.msg_type, MessageType::Patch);
+
+    let cp_state = match must(try_optimistic_write(&state49, cp_msg)) {
+        WriteOutcome::Accepted(next) => next,
+        WriteOutcome::StaleHead { .. } => unreachable!("checkpoint must apply to state49"),
+    };
+    let peer_doc = sortify_json(&json!({
+        "content": "v48",
+        "highlightMode": "gfm",
+        "metadata": {"title": "MidBatchPeer"}
+    }));
+    let peer_msgs = must(build_next_messages(&cp_state, &peer_doc));
+    let peer_msg = must_some(peer_msgs.first(), "mid-batch peer msg");
+    let peer_wire_enc = must(encrypt_wire(&must(peer_msg.to_wire_string()), &edit_keys));
+
+    let state = Arc::new(Mutex::new(MockServerState::new()));
+    {
+        let mut guard = state.lock().await;
+        let _ = guard.channels.insert(
+            chan_id.clone(),
+            MockChannel {
+                validate_key_b64: encode_standard_b64(&edit_keys.validate_key),
+                history: history49,
+                broadcast_actions: vec![
+                    BroadcastAction::AcceptNormal,
+                    BroadcastAction::RejectWithPeer(peer_wire_enc),
+                ],
+            },
+        );
+    }
+
+    let (origin, server_handle) = spawn_unified_mock_server(Arc::clone(&state)).await;
+    let client = test_client();
+    let edit_url = format!("{origin}/code/#/2/code/edit/{edit_key_str}/");
+
+    let final_doc = must(
+        client
+            .write_pad_content(&edit_url, None, "after-checkpoint", 2)
+            .await,
+    );
+    let expected_json = sortify_json(&json!({
+        "content": "after-checkpoint",
+        "highlightMode": "gfm",
+        "metadata": {"title": "MidBatchPeer"}
+    }));
+    assert_eq!(final_doc.raw_json, expected_json);
+    assert_eq!(final_doc.content_text.as_deref(), Some("after-checkpoint"));
+
+    let (history, broadcasts) = {
+        let guard = state.lock().await;
+        let ch = must_some(guard.channels.get(&chan_id), "channel");
+        (ch.history.clone(), guard.broadcast_count)
+    };
+    // 1: checkpoint, 2: conflicted patch, 3: rebased patch onto MidBatchPeer.
+    assert_eq!(broadcasts, 3);
+    assert_eq!(history.len(), 52);
+    let replayed = replay_encrypted_history(&edit_keys, &history);
+    assert_eq!(replayed.doc, expected_json);
+    assert_eq!(replayed.head_msg_hash, final_doc.head_msg_hash);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn write_pad_diverged_resync_when_message_landed_commits_without_retry() {
+    let edit_key_str = encode_hash_b64(&SEED_11_1);
+    let edit_keys = must(derive_edit2(&edit_key_str, None));
+    let chan_id = edit_keys.view.channel.0.clone();
+
+    // Case 1: single-message write where a stale non-chaining peer message arrives before ACK,
+    // but the server DID commit our message. Must succeed even with max_retries = 0.
+    let doc0 = sortify_json(&json!({
+        "content": "v0",
+        "highlightMode": "gfm",
+        "metadata": {"title": "Original"}
+    }));
+    let (_state0, wire0) = encrypt_chain_doc(&edit_keys, &doc0);
+
+    let state = Arc::new(Mutex::new(MockServerState::new()));
+    {
+        let mut guard = state.lock().await;
+        let _ = guard.channels.insert(
+            chan_id.clone(),
+            MockChannel {
+                validate_key_b64: encode_standard_b64(&edit_keys.validate_key),
+                history: vec![wire0.clone()],
+                broadcast_actions: vec![BroadcastAction::DeliverStalePeerAndCommitClient(
+                    wire0.clone(),
+                )],
+            },
+        );
+    }
+
+    let (origin, server_handle) = spawn_unified_mock_server(Arc::clone(&state)).await;
+    let client = test_client();
+    let edit_url = format!("{origin}/code/#/2/code/edit/{edit_key_str}/");
+
+    let updated = must(
+        client
+            .write_pad_content(&edit_url, None, "landed-after-diverge", 0)
+            .await,
+    );
+    assert_eq!(
+        updated.content_text.as_deref(),
+        Some("landed-after-diverge")
+    );
+    let (history1, broadcasts1) = {
+        let guard = state.lock().await;
+        let ch = must_some(guard.channels.get(&chan_id), "channel");
+        (ch.history.clone(), guard.broadcast_count)
+    };
+    assert_eq!(broadcasts1, 1);
+    let replayed1 = replay_encrypted_history(&edit_keys, &history1);
+    assert_eq!(replayed1.head_msg_hash, updated.head_msg_hash);
+    assert_eq!(replayed1.doc, updated.raw_json);
+
+    // Case 2: 2-message [checkpoint, patch] write (patch_count == 49) where a stale peer message
+    // triggers diverged re-sync on the checkpoint, checkpoint landed, and patch continues cleanly.
+    let (state49, history49) = build_channel_with_n_patches(&edit_keys, 49);
+    assert_eq!(state49.patch_count, 49);
+    let stale_wire = must_some(history49.first(), "first history wire").clone();
+    {
+        let mut guard = state.lock().await;
+        guard.broadcast_count = 0;
+        let _ = guard.channels.insert(
+            chan_id.clone(),
+            MockChannel {
+                validate_key_b64: encode_standard_b64(&edit_keys.validate_key),
+                history: history49,
+                broadcast_actions: vec![
+                    BroadcastAction::DeliverStalePeerAndCommitClient(stale_wire),
+                    BroadcastAction::AcceptNormal,
+                ],
+            },
+        );
+    }
+
+    let updated2 = must(
+        client
+            .write_pad_content(&edit_url, None, "checkpoint-landed-then-patch", 0)
+            .await,
+    );
+    assert_eq!(
+        updated2.content_text.as_deref(),
+        Some("checkpoint-landed-then-patch")
+    );
+    let (history2, broadcasts2) = {
+        let guard = state.lock().await;
+        let ch = must_some(guard.channels.get(&chan_id), "channel");
+        (ch.history.clone(), guard.broadcast_count)
+    };
+    assert_eq!(broadcasts2, 2);
+    assert_eq!(history2.len(), 51);
+    let replayed2 = replay_encrypted_history(&edit_keys, &history2);
+    assert_eq!(replayed2.head_msg_hash, updated2.head_msg_hash);
+    assert_eq!(replayed2.doc, updated2.raw_json);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn write_pad_diverged_resync_when_dropped_returns_write_conflict() {
+    let edit_key_str = encode_hash_b64(&SEED_11_1);
+    let edit_keys = must(derive_edit2(&edit_key_str, None));
+    let chan_id = edit_keys.view.channel.0.clone();
+
+    let doc0 = sortify_json(&json!({
+        "content": "v0",
+        "highlightMode": "gfm",
+        "metadata": {"title": "Original"}
+    }));
+    let (state0, wire0) = encrypt_chain_doc(&edit_keys, &doc0);
+
+    // Stale peer triggers diverged re-sync and server did NOT commit our message
+    // (head stayed at state0). Must return WriteConflict, never falsely claim Committed.
+    let state = Arc::new(Mutex::new(MockServerState::new()));
+    {
+        let mut guard = state.lock().await;
+        let _ = guard.channels.insert(
+            chan_id.clone(),
+            MockChannel {
+                validate_key_b64: encode_standard_b64(&edit_keys.validate_key),
+                history: vec![wire0.clone()],
+                broadcast_actions: vec![BroadcastAction::DeliverStalePeerAndDropClient(wire0)],
+            },
+        );
+    }
+
+    let (origin, server_handle) = spawn_unified_mock_server(Arc::clone(&state)).await;
+    let client = test_client();
+    let edit_url = format!("{origin}/code/#/2/code/edit/{edit_key_str}/");
+
+    match client
+        .write_pad_content(&edit_url, None, "must-not-claim-committed", 0)
+        .await
+    {
+        Err(ClientError::WriteConflict {
+            attempts,
+            expected_head,
+            actual_head,
+        }) => {
+            assert_eq!(attempts, 1);
+            assert_eq!(expected_head, state0.head_msg_hash);
+            assert_eq!(actual_head, state0.head_msg_hash);
+        }
+        Ok(_)
+        | Err(
+            ClientError::Crypto(_)
+            | ClientError::Encoding(_)
+            | ClientError::ChainPad(_)
+            | ClientError::Blob(_)
+            | ClientError::Netflux(_)
+            | ClientError::Http(_)
+            | ClientError::HttpStatus { .. }
+            | ClientError::MfaRequired
+            | ClientError::ReadOnlyPad
+            | ClientError::InvalidUrl(_)
+            | ClientError::InvalidDocument(_)
+            | ClientError::InvalidProtocol(_)
+            | ClientError::AuthRejected(_)
+            | ClientError::Json(_),
+        ) => unreachable!("expected WriteConflict when diverged write did not land"),
+    }
+
+    let history_after_drop = {
+        let guard = state.lock().await;
+        must_some(guard.channels.get(&chan_id), "channel")
+            .history
+            .clone()
+    };
+    assert_eq!(history_after_drop.len(), 1);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn write_pad_diverged_resync_when_superseded_rebases_onto_winner() {
+    let edit_key_str = encode_hash_b64(&SEED_11_1);
+    let edit_keys = must(derive_edit2(&edit_key_str, None));
+    let chan_id = edit_keys.view.channel.0.clone();
+
+    let doc0 = sortify_json(&json!({
+        "content": "v0",
+        "highlightMode": "gfm",
+        "metadata": {"title": "Original"}
+    }));
+    let (state0, wire0) = encrypt_chain_doc(&edit_keys, &doc0);
+
+    // Stale peer triggers diverged re-sync and a different winner message landed on the server.
+    // With max_retries = 1, client must rebase onto winner and commit cleanly.
+    let winner_doc = sortify_json(&json!({
+        "content": "v0",
+        "highlightMode": "gfm",
+        "metadata": {"title": "WinnerTitle"}
+    }));
+    let winner_msgs = must(build_next_messages(&state0, &winner_doc));
+    let winner_msg = must_some(winner_msgs.first(), "winner msg");
+    let winner_wire_enc = must(encrypt_wire(&must(winner_msg.to_wire_string()), &edit_keys));
+
+    let state = Arc::new(Mutex::new(MockServerState::new()));
+    {
+        let mut guard = state.lock().await;
+        let _ = guard.channels.insert(
+            chan_id.clone(),
+            MockChannel {
+                validate_key_b64: encode_standard_b64(&edit_keys.validate_key),
+                history: vec![wire0.clone()],
+                broadcast_actions: vec![BroadcastAction::DeliverStalePeerAndReplaceWith {
+                    delivered_stale_wire: wire0,
+                    committed_winner_wire: winner_wire_enc,
+                }],
+            },
+        );
+    }
+
+    let (origin, server_handle) = spawn_unified_mock_server(Arc::clone(&state)).await;
+    let client = test_client();
+    let edit_url = format!("{origin}/code/#/2/code/edit/{edit_key_str}/");
+
+    let rebased = must(
+        client
+            .write_pad_content(&edit_url, None, "rebased-after-diverge", 1)
+            .await,
+    );
+    let expected_rebased_json = sortify_json(&json!({
+        "content": "rebased-after-diverge",
+        "highlightMode": "gfm",
+        "metadata": {"title": "WinnerTitle"}
+    }));
+    assert_eq!(rebased.raw_json, expected_rebased_json);
+    let (history_rebased, broadcasts_rebased) = {
+        let guard = state.lock().await;
+        let ch = must_some(guard.channels.get(&chan_id), "channel");
+        (ch.history.clone(), guard.broadcast_count)
+    };
+    assert_eq!(broadcasts_rebased, 2);
+    assert_eq!(history_rebased.len(), 3);
+    let replayed = replay_encrypted_history(&edit_keys, &history_rebased);
+    assert_eq!(replayed.doc, expected_rebased_json);
+    assert_eq!(replayed.head_msg_hash, rebased.head_msg_hash);
+
+    server_handle.abort();
+}
+
+fn encrypt_pipe_href(key: &[u8; 32], nonce: [u8; 24], plain: &str) -> String {
+    let cipher = XSalsa20Poly1305::new(key.into());
+    let ct = must(cipher.encrypt(Nonce::from_slice(&nonce), plain.as_bytes()));
+    format!(
+        "{}|{}",
+        encode_standard_b64(&nonce),
+        encode_standard_b64(&ct)
+    )
+}
+
+#[tokio::test]
+async fn list_drive_decrypts_secondary_key_href_before_crypt_key() {
+    let account = must(derive_account("bob", "secondary-key-test-pw", ""));
+    let login_path = block_url_path(&account);
+
+    let drive_seed: [u8; 18] = [0x5A; 18];
+    let drive_key_str = encode_hash_b64(&drive_seed);
+    let drive_keys = must(derive_edit2(&drive_key_str, None));
+    let login_block_json =
+        json!({ "User_hash": format!("/2/drive/edit/{drive_key_str}/") }).to_string();
+
+    let block_nonce = [0x44_u8; 24];
+    let block_cipher = XSalsa20Poly1305::new((&account.block_symmetric).into());
+    let block_ct =
+        must(block_cipher.encrypt(Nonce::from_slice(&block_nonce), login_block_json.as_bytes()));
+    let mut login_block_bytes = Vec::with_capacity(1 + 24 + block_ct.len());
+    login_block_bytes.push(0x00);
+    login_block_bytes.extend_from_slice(&block_nonce);
+    login_block_bytes.extend_from_slice(&block_ct);
+
+    let plain_secondary = "/code/#/2/code/edit/AAECAwQFBgcICQoLDA0ODxAR/";
+    let plain_crypt = "/pad/#/2/pad/edit/AAECAwQFBgcICQoLDA0ODxAR/";
+    let ro_fallback = "/code/#/2/code/view/lZ9tqs8M5hIZh9JJElHc9VDJX2Am+TodlqD0FkyxxkI/";
+    let wrong_key = [0xEE_u8; 32];
+
+    let drive_doc = sortify_json(&json!({
+        "filesData": {
+            "10": {
+                "channel": "11111111111111111111111111111111",
+                "href": encrypt_pipe_href(&drive_keys.secondary_key, [0x61_u8; 24], plain_secondary),
+                "roHref": ro_fallback,
+                "title": "Secondary Key Pad"
+            },
+            "20": {
+                "channel": "22222222222222222222222222222222",
+                "href": encrypt_pipe_href(&drive_keys.view.crypt_key, [0x62_u8; 24], plain_crypt),
+                "roHref": ro_fallback,
+                "title": "Crypt Key Pad"
+            },
+            "30": {
+                "channel": "33333333333333333333333333333333",
+                "href": encrypt_pipe_href(&wrong_key, [0x63_u8; 24], plain_secondary),
+                "roHref": ro_fallback,
+                "title": "Undecryptable Pad"
+            }
+        }
+    }));
+    let (_drive_state, drive_wire) = encrypt_chain_doc(&drive_keys, &drive_doc);
+
+    let state = Arc::new(Mutex::new(MockServerState::new()));
+    {
+        let mut guard = state.lock().await;
+        let _ = guard
+            .http_get_routes
+            .insert(login_path, (200, login_block_bytes));
+        let _ = guard.channels.insert(
+            drive_keys.view.channel.0,
+            MockChannel {
+                validate_key_b64: encode_standard_b64(&drive_keys.validate_key),
+                history: vec![drive_wire],
+                broadcast_actions: Vec::new(),
+            },
+        );
+    }
+
+    let (origin, server_handle) = spawn_unified_mock_server(state).await;
+    let client = test_client();
+
+    let items = must(
+        client
+            .list_drive(&origin, "bob", "secondary-key-test-pw", "")
+            .await,
+    );
+    assert_eq!(items.len(), 3);
+    assert_eq!(
+        items.first(),
+        Some(&DriveItem {
+            id: "10".to_owned(),
+            title: "Secondary Key Pad".to_owned(),
+            channel: "11111111111111111111111111111111".to_owned(),
+            href: Some(plain_secondary.to_owned()),
+            read_only: false,
+        })
+    );
+    assert_eq!(
+        items.get(1),
+        Some(&DriveItem {
+            id: "20".to_owned(),
+            title: "Crypt Key Pad".to_owned(),
+            channel: "22222222222222222222222222222222".to_owned(),
+            href: Some(plain_crypt.to_owned()),
+            read_only: false,
+        })
+    );
+    assert_eq!(
+        items.get(2),
+        Some(&DriveItem {
+            id: "30".to_owned(),
+            title: "Undecryptable Pad".to_owned(),
+            channel: "33333333333333333333333333333333".to_owned(),
+            href: Some(ro_fallback.to_owned()),
+            read_only: true,
+        })
+    );
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn list_drive_returns_mfa_required_on_http_401() {
+    let mfa_account = must(derive_account("mfa-user", "mfa-pass", ""));
+    let mfa_login_path = block_url_path(&mfa_account);
+
+    let state = Arc::new(Mutex::new(MockServerState::new()));
+    {
+        let mut guard = state.lock().await;
+        let _ = guard
+            .http_get_routes
+            .insert(mfa_login_path, (401, b"mfa required".to_vec()));
+    }
+
+    let (origin, server_handle) = spawn_unified_mock_server(state).await;
+    let client = test_client();
+
+    match client.list_drive(&origin, "mfa-user", "mfa-pass", "").await {
+        Err(ClientError::MfaRequired) => {}
+        Ok(_)
+        | Err(
+            ClientError::Crypto(_)
+            | ClientError::Encoding(_)
+            | ClientError::ChainPad(_)
+            | ClientError::Blob(_)
+            | ClientError::Netflux(_)
+            | ClientError::Http(_)
+            | ClientError::HttpStatus { .. }
+            | ClientError::ReadOnlyPad
+            | ClientError::WriteConflict { .. }
+            | ClientError::InvalidUrl(_)
+            | ClientError::InvalidDocument(_)
+            | ClientError::InvalidProtocol(_)
+            | ClientError::AuthRejected(_)
+            | ClientError::Json(_),
+        ) => unreachable!("expected ClientError::MfaRequired on HTTP 401"),
+    }
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn write_non_code_json_pad_preserves_metadata_for_primitive_content() {
+    let edit_key_str = encode_hash_b64(&SEED_11_1);
+    let edit_keys = must(derive_edit2(&edit_key_str, None));
+    let chan_id = edit_keys.view.channel.0.clone();
+
+    let initial_doc = sortify_json(&json!({
+        "content": "initial",
+        "metadata": {"title": "KeepMe", "rev": 1}
+    }));
+    let (_initial_state, initial_wire) = encrypt_chain_doc(&edit_keys, &initial_doc);
+
+    let state = Arc::new(Mutex::new(MockServerState::new()));
+    {
+        let mut guard = state.lock().await;
+        let _ = guard.channels.insert(
+            chan_id,
+            MockChannel {
+                validate_key_b64: encode_standard_b64(&edit_keys.validate_key),
+                history: vec![initial_wire],
+                broadcast_actions: Vec::new(),
+            },
+        );
+    }
+
+    let (origin, server_handle) = spawn_unified_mock_server(state).await;
+    let client = test_client();
+    let pad_url = format!("{origin}/pad/#/2/pad/edit/{edit_key_str}/");
+
+    for primitive in ["42", "true", "null", "\"quoted\""] {
+        let updated = must(client.write_pad_content(&pad_url, None, primitive, 1).await);
+        let expected = sortify_json(&json!({
+            "content": primitive,
+            "metadata": {"title": "KeepMe", "rev": 1}
+        }));
+        assert_eq!(updated.raw_json, expected);
+        assert_eq!(updated.content_text.as_deref(), Some(primitive));
+    }
+
+    // Full JSON object replacement still replaces the document canonically.
+    let replaced_obj = must(
+        client
+            .write_pad_content(&pad_url, None, "{\"z\":1,\"a\":2}", 1)
+            .await,
+    );
+    assert_eq!(replaced_obj.raw_json, "{\"a\":2,\"z\":1}");
+    assert_eq!(replaced_obj.content_text, None);
+
+    // Full JSON array replacement (for example HyperJSON) replaces the document canonically.
+    let replaced_arr = must(
+        client
+            .write_pad_content(&pad_url, None, "[\"BODY\",{\"b\":2,\"a\":1},[]]", 1)
+            .await,
+    );
+    assert_eq!(replaced_arr.raw_json, "[\"BODY\",{\"a\":1,\"b\":2},[]]");
+    assert_eq!(replaced_arr.content_text, None);
+
+    server_handle.abort();
 }

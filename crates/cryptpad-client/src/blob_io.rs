@@ -70,8 +70,9 @@ impl CryptPadClient {
             }
         }
 
+        let effective_password = if parsed.has_password { password } else { None };
         let base_origin = normalize_http_origin(&parsed.origin)?;
-        let file_keys = derive_file2(&parsed.key_str, password)?;
+        let file_keys = derive_file2(&parsed.key_str, effective_password)?;
         let blob_id = file_keys.channel.0.as_str();
         let prefix = blob_id.get(..2).ok_or_else(|| {
             ClientError::InvalidProtocol("blob channel ID shorter than 2 characters".to_owned())
@@ -93,6 +94,9 @@ impl CryptPadClient {
     /// Encrypts and uploads a binary file to a `CryptPad` instance using the Section 8.3 two-step
     /// `/api/auth/` `UPLOAD_COOKIE` handshake and the Section 9.2 chunked
     /// `/upload-blob/<prefix>/<id>` POST loop.
+    ///
+    /// WebSocket quota and finalization RPCs (`GET_FILE_SIZE`, `UPLOAD_STATUS`, and
+    /// `UPLOAD_COMPLETE`) are out of scope for this stateless HTTP upload method.
     ///
     /// Returns the constructed v2 file capability URL (`{origin}/file/#/2/file/<key>/` or
     /// `{origin}/file/#/2/file/<key>/p/` when a non-empty `password` is supplied).

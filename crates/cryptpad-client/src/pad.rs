@@ -270,7 +270,15 @@ async fn broadcast_optimistic_batch(
             ))
             .await?;
             *session = fresh_session;
-            working_state = synced_state;
+            if synced_state.head_msg_hash == candidate_state.head_msg_hash {
+                working_state = synced_state;
+                continue;
+            }
+            return Ok(BatchOutcome::Conflict {
+                expected_head: msg.last_msg_hash.clone(),
+                actual_head: synced_state.head_msg_hash.clone(),
+                rebased_state: synced_state,
+            });
         }
 
         match try_optimistic_write(&working_state, msg)? {
@@ -416,7 +424,10 @@ fn build_target_json(
     }
 
     if let Ok(parsed_new) = serde_json::from_str::<Value>(new_content) {
-        return Ok(sortify_json(&parsed_new));
+        match parsed_new {
+            Value::Object(_) | Value::Array(_) => return Ok(sortify_json(&parsed_new)),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
     }
 
     if !current_raw_json.is_empty()

@@ -73,15 +73,17 @@ pub fn resolve_drive_href(
 }
 
 fn decrypt_drive_href(encoded: &str, key: &[u8; 32]) -> Option<String> {
-    if let Some((nonce_b64, box_b64)) = encoded.split_once('|') {
-        let nonce_vec = decode_standard_b64(nonce_b64).ok()?;
-        let nonce_arr: [u8; 24] = nonce_vec.try_into().ok()?;
-        let box_bytes = decode_standard_b64(box_b64).ok()?;
+    if let Some((nonce_b64, box_b64)) = encoded.split_once('|')
+        && let Ok(nonce_vec) = decode_standard_b64(nonce_b64)
+        && let Ok(nonce_arr) = <[u8; 24]>::try_from(nonce_vec)
+        && let Ok(box_bytes) = decode_standard_b64(box_b64)
+    {
         let cipher = XSalsa20Poly1305::new(key.into());
-        let plain_bytes = cipher
-            .decrypt(Nonce::from_slice(&nonce_arr), box_bytes.as_slice())
-            .ok()?;
-        return String::from_utf8(plain_bytes).ok();
+        if let Ok(plain_bytes) = cipher.decrypt(Nonce::from_slice(&nonce_arr), box_bytes.as_slice())
+            && let Ok(plain) = String::from_utf8(plain_bytes)
+        {
+            return Some(plain);
+        }
     }
 
     if let Ok(decoded) = decode_standard_b64(encoded)
@@ -98,6 +100,19 @@ fn decrypt_drive_href(encoded: &str, key: &[u8; 32]) -> Option<String> {
     decrypt_wire(encoded, key, None)
         .ok()
         .map(|dec| dec.plaintext)
+}
+
+fn resolve_drive_href_with_keys(
+    href: Option<&str>,
+    ro_href: Option<&str>,
+    keys: &[&[u8; 32]],
+) -> Option<(String, bool)> {
+    for &key in keys {
+        if let Some(resolved) = resolve_drive_href(href, None, Some(key)) {
+            return Some(resolved);
+        }
+    }
+    resolve_drive_href(href, ro_href, None)
 }
 
 impl CryptPadClient {
@@ -154,14 +169,14 @@ impl CryptPadClient {
 
         let parsed_drive = parse_pad_url(user_hash)?;
         let drive_keys = resolve_pad_keys(&parsed_drive, None)?;
-        let (drive_channel, crypt_key, validate_key, decrypt_href_key) = match &drive_keys {
+        let (drive_channel, crypt_key, validate_key, decrypt_href_keys) = match &drive_keys {
             PadKeys::Edit(edit) => (
                 edit.view.channel.0.as_str(),
                 &edit.view.crypt_key,
                 Some(edit.validate_key),
-                Some(&edit.view.crypt_key),
+                vec![&edit.secondary_key, &edit.view.crypt_key],
             ),
-            PadKeys::View(view) => (view.channel.0.as_str(), &view.crypt_key, None, None),
+            PadKeys::View(view) => (view.channel.0.as_str(), &view.crypt_key, None, Vec::new()),
         };
 
         let ws_url = origin_to_ws_url(&base_origin)?;
@@ -174,13 +189,13 @@ impl CryptPadClient {
         .await?;
         let _ = session.leave(drive_channel, "").await;
 
-        parse_drive_items(&state.doc, decrypt_href_key)
+        parse_drive_items(&state.doc, &decrypt_href_keys)
     }
 }
 
 fn parse_drive_items(
     raw_doc: &str,
-    drive_crypt_key: Option<&[u8; 32]>,
+    drive_href_keys: &[&[u8; 32]],
 ) -> Result<Vec<DriveItem>, ClientError> {
     if raw_doc.is_empty() {
         return Ok(Vec::new());
@@ -226,10 +241,11 @@ fn parse_drive_items(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
 
-        let (href, read_only) = match resolve_drive_href(raw_href, raw_ro_href, drive_crypt_key) {
-            Some((resolved, ro)) => (Some(resolved), ro),
-            None => (None, false),
-        };
+        let (href, read_only) =
+            match resolve_drive_href_with_keys(raw_href, raw_ro_href, drive_href_keys) {
+                Some((resolved, ro)) => (Some(resolved), ro),
+                None => (None, false),
+            };
 
         items.push(DriveItem {
             id: id.clone(),
