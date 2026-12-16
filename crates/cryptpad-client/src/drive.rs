@@ -168,18 +168,55 @@ impl CryptPadClient {
             })?;
 
         let parsed_drive = parse_pad_url(user_hash)?;
-        let drive_keys = resolve_pad_keys(&parsed_drive, None)?;
-        let (drive_channel, crypt_key, validate_key, decrypt_href_keys) = match &drive_keys {
+        Box::pin(self.list_drive_from_parsed(&base_origin, &parsed_drive, None)).await
+    }
+
+    /// Lists entries from a `CryptDrive` or shared folder capability URL directly without
+    /// requiring account login credentials.
+    ///
+    /// Supports both `/drive/#/2/drive/edit/...` (decrypting encrypted `href` values with
+    /// `secondary_key` / `crypt_key`) and `/drive/#/2/drive/view/...` (falling back to
+    /// `roHref`), plus `/p/` password-protected links.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Crypto`] if `drive_url` is malformed or requires a `/p/` password,
+    /// [`ClientError::InvalidUrl`] if `drive_url` omits an `http://`/`https://` origin,
+    /// [`ClientError::InvalidDocument`] if the `CryptDrive` JSON is malformed, or
+    /// transport/`ChainPad` errors.
+    pub async fn list_drive_url(
+        &self,
+        drive_url: &str,
+        password: Option<&str>,
+    ) -> Result<Vec<DriveItem>, ClientError> {
+        let parsed_drive = parse_pad_url(drive_url)?;
+        let base_origin = normalize_http_origin(&parsed_drive.origin)?;
+        Box::pin(self.list_drive_from_parsed(&base_origin, &parsed_drive, password)).await
+    }
+
+    async fn list_drive_from_parsed(
+        &self,
+        base_origin: &str,
+        parsed_drive: &cryptpad_crypto::ParsedPadUrl,
+        password: Option<&str>,
+    ) -> Result<Vec<DriveItem>, ClientError> {
+        let drive_keys = resolve_pad_keys(parsed_drive, password)?;
+        let (drive_channel, crypt_key, validate_key, owned_href_keys) = match &drive_keys {
             PadKeys::Edit(edit) => (
                 edit.view.channel.0.as_str(),
                 &edit.view.crypt_key,
                 Some(edit.validate_key),
-                vec![&edit.secondary_key, &edit.view.crypt_key],
+                vec![
+                    edit.href_crypt_key(),
+                    edit.secondary_key,
+                    edit.view.crypt_key,
+                ],
             ),
             PadKeys::View(view) => (view.channel.0.as_str(), &view.crypt_key, None, Vec::new()),
         };
+        let decrypt_href_keys: Vec<&[u8; 32]> = owned_href_keys.iter().collect();
 
-        let ws_url = origin_to_ws_url(&base_origin)?;
+        let ws_url = origin_to_ws_url(base_origin)?;
         let (mut session, state) = Box::pin(sync_and_replay_channel(
             &ws_url,
             drive_channel,

@@ -232,18 +232,23 @@ impl McpServer {
     }
 
     async fn tool_list_drive(&self, args: &Map<String, Value>) -> Result<Value, String> {
-        let origin = required_str(args, "origin")?;
-        let username = required_str(args, "username")?;
-        let password = required_str(args, "password")?;
-        let custom_salt = optional_str(args, "custom_salt")?.unwrap_or("");
-
-        let items: Vec<DriveItem> =
+        let items: Vec<DriveItem> = if let Some(drive_url) = optional_str(args, "drive_url")? {
+            let password = optional_str(args, "password")?;
+            Box::pin(self.client.list_drive_url(drive_url, password))
+                .await
+                .map_err(|err| format!("cryptpad_list_drive failed: {err}"))?
+        } else {
+            let origin = required_str(args, "origin")?;
+            let username = required_str(args, "username")?;
+            let password = required_str(args, "password")?;
+            let custom_salt = optional_str(args, "custom_salt")?.unwrap_or("");
             Box::pin(
                 self.client
                     .list_drive(origin, username, password, custom_salt),
             )
             .await
-            .map_err(|err| format!("cryptpad_list_drive failed: {err}"))?;
+            .map_err(|err| format!("cryptpad_list_drive failed: {err}"))?
+        };
 
         let mut serialized = Vec::with_capacity(items.len());
         for item in items {
@@ -434,29 +439,33 @@ fn pad_write_tool_def() -> Value {
 fn list_drive_tool_def() -> Value {
     json!({
         "name": "cryptpad_list_drive",
-        "description": "Log into a CryptPad account and list items in its CryptDrive.",
+        "description": "List items in a CryptDrive using either a direct drive_url capability link or account login credentials (origin, username, password).",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "drive_url": {
+                    "type": "string",
+                    "description": "Direct CryptPad v2 CryptDrive or shared folder capability URL (including # fragment). When provided, origin and username are not needed."
+                },
                 "origin": {
                     "type": "string",
-                    "description": "CryptPad instance origin (for example https://cryptpad.fr)."
+                    "description": "CryptPad instance origin (for example https://cryptpad.fr), used with username and password."
                 },
                 "username": {
                     "type": "string",
-                    "description": "CryptPad account username."
+                    "description": "CryptPad account username, used with origin and password."
                 },
                 "password": {
                     "type": "string",
-                    "description": "CryptPad account password."
+                    "description": "CryptPad account password, or optional /p/ password when drive_url is password-protected."
                 },
                 "custom_salt": {
                     "type": "string",
                     "default": "",
-                    "description": "Optional instance-specific custom scrypt salt."
+                    "description": "Optional instance-specific custom scrypt salt for account login."
                 }
             },
-            "required": ["origin", "username", "password"]
+            "required": []
         }
     })
 }

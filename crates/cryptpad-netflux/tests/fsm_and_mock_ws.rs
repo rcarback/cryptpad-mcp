@@ -954,6 +954,24 @@ fn negative_frame_decode_returns_invalid_frame() {
         }
     );
 
+    // Metadata without "txid" (matching live CryptPad servers) decodes with default txid 0.
+    let meta_no_txid = must(HistoryKeeperMsg::decode(
+        &json!({
+            "channel": CHAN_ID,
+            "created": 1_700_000_000_000_u64,
+            "validateKey": "vk_b64=="
+        })
+        .to_string(),
+    ));
+    assert_eq!(
+        meta_no_txid,
+        HistoryKeeperMsg::Metadata {
+            txid: 0,
+            channel: CHAN_ID.to_owned(),
+            validate_key: Some("vk_b64==".to_owned()),
+        }
+    );
+
     let done_false_err = must(HistoryKeeperMsg::decode(
         &json!({
             "error": false,
