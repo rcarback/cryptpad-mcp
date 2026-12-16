@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/cryptpad-encoding"]
+members = [
+    "crates/cryptpad-encoding",
+    "crates/cryptpad-crypto",
+]
 
 [workspace.package]
 edition = "2024"
