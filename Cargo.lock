@@ -132,6 +132,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cryptpad-chainpad"
+version = "0.1.0"
+dependencies = [
+ "cryptpad-encoding",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "cryptpad-crypto"
 version = "0.1.0"
 dependencies = [

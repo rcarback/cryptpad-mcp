@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/cryptpad-encoding",
     "crates/cryptpad-crypto",
+    "crates/cryptpad-chainpad",
 ]
 
 [workspace.package]
