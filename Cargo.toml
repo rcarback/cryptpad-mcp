@@ -4,6 +4,7 @@ members = [
     "crates/cryptpad-encoding",
     "crates/cryptpad-crypto",
     "crates/cryptpad-chainpad",
+    "crates/cryptpad-blob",
 ]
 
 [workspace.package]
