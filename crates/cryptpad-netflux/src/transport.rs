@@ -93,8 +93,6 @@ pub struct NetfluxSession {
     rpc_cookie: Option<String>,
     rate_limiter: SendRateLimiter,
     pending_keepalive_seqs: HashSet<u64>,
-    last_incoming: Instant,
-    last_ping_activity: Instant,
 }
 
 impl NetfluxSession {
@@ -109,7 +107,6 @@ impl NetfluxSession {
     /// [`NetfluxError::InvalidFrame`] on malformed wire JSON.
     pub async fn connect(ws_url: &str) -> Result<Self, NetfluxError> {
         let (ws, _response) = Box::pin(connect_async(ws_url)).await?;
-        let now = Instant::now();
         let mut session = Self {
             ws,
             my_uid: String::new(),
@@ -119,8 +116,6 @@ impl NetfluxSession {
             rpc_cookie: None,
             rate_limiter: SendRateLimiter::new(),
             pending_keepalive_seqs: HashSet::new(),
-            last_incoming: now,
-            last_ping_activity: now,
         };
 
         loop {
@@ -205,7 +200,12 @@ impl NetfluxSession {
         while !jack_received || !self_joined {
             let frame = self.recv_frame(true).await?;
             match frame {
-                ServerFrame::Jack(seq, ch) if seq == join_seq && ch == channel => {
+                ServerFrame::Jack(seq, ch) if seq == join_seq => {
+                    if ch != channel {
+                        return Err(NetfluxError::UnexpectedFrame(format!(
+                            "JACK channel mismatch for seq {seq}: expected {channel}, got {ch}"
+                        )));
+                    }
                     jack_received = true;
                 }
                 ServerFrame::Error(seq, code, detail) if seq == join_seq => {
@@ -650,16 +650,18 @@ impl NetfluxSession {
     }
 
     async fn recv_frame(&mut self, send_keepalive: bool) -> Result<ServerFrame, NetfluxError> {
+        let mut last_incoming = Instant::now();
+        let mut last_ping_activity = last_incoming;
         loop {
             let now = Instant::now();
-            let idle_deadline = self.last_incoming + IDLE_DISCONNECT_TIMEOUT;
+            let idle_deadline = last_incoming + IDLE_DISCONNECT_TIMEOUT;
             if now >= idle_deadline {
                 return Err(NetfluxError::Timeout(
                     "90s idle timeout without incoming server frame",
                 ));
             }
 
-            let ping_deadline = self.last_ping_activity + KEEPALIVE_PING_INTERVAL;
+            let ping_deadline = last_ping_activity + KEEPALIVE_PING_INTERVAL;
             let next_deadline = if send_keepalive && ping_deadline < idle_deadline {
                 ping_deadline
             } else {
@@ -676,7 +678,7 @@ impl NetfluxSession {
                 if send_keepalive {
                     let ping_seq = self.alloc_seq();
                     let _ = self.pending_keepalive_seqs.insert(ping_seq);
-                    self.last_ping_activity = Instant::now();
+                    last_ping_activity = Instant::now();
                     self.send_frame(&ClientFrame::Ping(ping_seq)).await?;
                 }
                 continue;
@@ -686,7 +688,7 @@ impl NetfluxSession {
                 return Err(NetfluxError::ConnectionClosed);
             };
             let msg = msg_res?;
-            self.last_incoming = Instant::now();
+            last_incoming = Instant::now();
 
             match msg {
                 Message::Text(text) => {
@@ -697,7 +699,7 @@ impl NetfluxSession {
                         }
                         ServerFrame::Ack(seq) => {
                             if self.pending_keepalive_seqs.remove(&seq) {
-                                self.last_ping_activity = Instant::now();
+                                last_ping_activity = Instant::now();
                             } else {
                                 return Ok(ServerFrame::Ack(seq));
                             }
@@ -707,7 +709,11 @@ impl NetfluxSession {
                         }
                         ServerFrame::Jack(seq, ch) => return Ok(ServerFrame::Jack(seq, ch)),
                         ServerFrame::Error(seq, code, detail) => {
-                            return Ok(ServerFrame::Error(seq, code, detail));
+                            if self.pending_keepalive_seqs.remove(&seq) {
+                                last_ping_activity = Instant::now();
+                            } else {
+                                return Ok(ServerFrame::Error(seq, code, detail));
+                            }
                         }
                         ServerFrame::Join(peer, ch) => return Ok(ServerFrame::Join(peer, ch)),
                         ServerFrame::Leave(peer, ch, reason) => {
@@ -800,18 +806,17 @@ fn parse_unauthenticated_rpc_reply(arr: &[Value]) -> Result<Value, NetfluxError>
         return Ok(Value::Null);
     };
 
-    if slot1.as_str() == Some("ERROR") {
-        let code = arr
-            .get(2)
-            .and_then(Value::as_str)
-            .unwrap_or("UNKNOWN_RPC_ERROR");
-        return Err(NetfluxError::RpcError {
-            code: code.to_owned(),
-        });
-    }
-
-    if arr.len() == 2 {
-        return Ok(slot1.clone());
+    if let Some(s) = slot1.as_str() {
+        if s == "ERROR" {
+            let code = arr
+                .get(2)
+                .and_then(Value::as_str)
+                .unwrap_or("UNKNOWN_RPC_ERROR");
+            return Err(NetfluxError::RpcError {
+                code: code.to_owned(),
+            });
+        }
+        return Err(NetfluxError::RpcError { code: s.to_owned() });
     }
 
     if slot1.is_null() {
@@ -822,10 +827,8 @@ fn parse_unauthenticated_rpc_reply(arr: &[Value]) -> Result<Value, NetfluxError>
         });
     }
 
-    if let Some(err_code) = slot1.as_str() {
-        return Err(NetfluxError::RpcError {
-            code: err_code.to_owned(),
-        });
+    if arr.len() == 2 {
+        return Ok(slot1.clone());
     }
 
     Ok(match arr.get(1..) {
@@ -852,5 +855,70 @@ mod tests {
             Err(t0 + RATE_LIMIT_WINDOW)
         );
         assert_eq!(limiter.try_acquire(t0 + RATE_LIMIT_WINDOW), Ok(()));
+    }
+
+    fn assert_rpc_error(res: Result<Value, NetfluxError>, expected_code: &str) {
+        match res {
+            Err(NetfluxError::RpcError { code }) => assert_eq!(code, expected_code),
+            Ok(_)
+            | Err(
+                NetfluxError::WebSocket(_)
+                | NetfluxError::Json(_)
+                | NetfluxError::InvalidFrame(_)
+                | NetfluxError::Crypto(_)
+                | NetfluxError::ConnectionClosed
+                | NetfluxError::ServerError { .. }
+                | NetfluxError::ChannelError { .. }
+                | NetfluxError::MissingHistoryKeeper
+                | NetfluxError::Timeout(_)
+                | NetfluxError::UnexpectedFrame(_),
+            ) => unreachable!("expected RpcError({expected_code})"),
+        }
+    }
+
+    #[test]
+    fn parse_unauthenticated_rpc_reply_handles_error_and_success_shapes() {
+        assert_rpc_error(
+            parse_unauthenticated_rpc_reply(&[json!("rpc_1"), json!("EPERM")]),
+            "EPERM",
+        );
+        assert_rpc_error(
+            parse_unauthenticated_rpc_reply(&[json!("rpc_2"), json!("ENOENT"), json!("missing")]),
+            "ENOENT",
+        );
+        assert_rpc_error(
+            parse_unauthenticated_rpc_reply(&[json!("rpc_3"), json!("ERROR"), json!("ENOENT")]),
+            "ENOENT",
+        );
+        assert_rpc_error(
+            parse_unauthenticated_rpc_reply(&[json!("rpc_4"), json!("ERROR")]),
+            "UNKNOWN_RPC_ERROR",
+        );
+
+        let ok_null_val =
+            parse_unauthenticated_rpc_reply(&[json!("rpc_5"), Value::Null, json!(1234)]);
+        match ok_null_val {
+            Ok(v) => assert_eq!(v, json!(1234)),
+            Err(err) => unreachable!("unexpected error: {err:?}"),
+        }
+
+        let ok_null_only = parse_unauthenticated_rpc_reply(&[json!("rpc_6"), Value::Null]);
+        match ok_null_only {
+            Ok(v) => assert_eq!(v, Value::Null),
+            Err(err) => unreachable!("unexpected error: {err:?}"),
+        }
+
+        let ok_direct_num = parse_unauthenticated_rpc_reply(&[json!("rpc_7"), json!(1234)]);
+        match ok_direct_num {
+            Ok(v) => assert_eq!(v, json!(1234)),
+            Err(err) => unreachable!("unexpected error: {err:?}"),
+        }
+
+        let ok_direct_obj =
+            parse_unauthenticated_rpc_reply(&[json!("rpc_8"), json!({"size": 1234})]);
+        match ok_direct_obj {
+            Ok(v) => assert_eq!(v, json!({"size": 1234})),
+            Err(err) => unreachable!("unexpected error: {err:?}"),
+        }
     }
 }

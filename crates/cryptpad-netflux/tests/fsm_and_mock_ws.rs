@@ -1,5 +1,7 @@
 //! Integration tests for `cryptpad-netflux` wire frames, pure FSM invariants, and loopback WebSocket transport.
 
+use std::time::Duration;
+
 use cryptpad_crypto::derive_edit2;
 use cryptpad_encoding::{decode_standard_b64, encode_hash_b64, encode_standard_b64};
 use cryptpad_netflux::{
@@ -857,4 +859,431 @@ fn verify_signed_rpc(
     let sig_arr: [u8; 64] = must(sig_bytes.try_into());
     let signature = Signature::from_bytes(&sig_arr);
     must(verifying_key.verify_strict(signed_payload.as_bytes(), &signature));
+}
+
+fn assert_invalid_frame<T>(res: &Result<T, NetfluxError>, input: &str) {
+    match res {
+        Err(NetfluxError::InvalidFrame(_)) => {}
+        Ok(_)
+        | Err(
+            NetfluxError::WebSocket(_)
+            | NetfluxError::Json(_)
+            | NetfluxError::Crypto(_)
+            | NetfluxError::ConnectionClosed
+            | NetfluxError::ServerError { .. }
+            | NetfluxError::ChannelError { .. }
+            | NetfluxError::MissingHistoryKeeper
+            | NetfluxError::RpcError { .. }
+            | NetfluxError::Timeout(_)
+            | NetfluxError::UnexpectedFrame(_),
+        ) => unreachable!("expected InvalidFrame for input: {input}"),
+    }
+}
+
+#[test]
+fn negative_frame_decode_returns_invalid_frame() {
+    let invalid_client_inputs = [
+        "{}",
+        "[]",
+        "[\"not_a_seq\",\"PING\"]",
+        "[0,\"srv\",\"UNKNOWN\"]",
+        "[1,\"UNKNOWN\"]",
+        "[1,\"JOIN\"]",
+        "[1,\"MSG\",\"chan\"]",
+    ];
+    for input in invalid_client_inputs {
+        assert_invalid_frame(&ClientFrame::decode(input), input);
+    }
+
+    let invalid_server_inputs = [
+        "42",
+        "[]",
+        "[0,\"srv\",\"UNKNOWN\"]",
+        "[0,\"\",\"IDENT\"]",
+        "[1,\"UNKNOWN\"]",
+        "[1,\"JACK\"]",
+        "[1,\"ERROR\"]",
+    ];
+    for input in invalid_server_inputs {
+        assert_invalid_frame(&ServerFrame::decode(input), input);
+    }
+
+    let invalid_hk_inputs = [
+        "\"scalar\"",
+        "[1,0,0]",
+        "{\"error\":true,\"channel\":\"c\"}",
+        "{\"state\":2,\"channel\":\"c\",\"txid\":1}",
+        "{\"txid\":1}",
+        "{\"channel\":\"c\",\"txid\":1,\"validateKey\":123}",
+    ];
+    for input in invalid_hk_inputs {
+        assert_invalid_frame(&HistoryKeeperMsg::decode(input), input);
+    }
+
+    // "error": null and "error": false must fall through instead of failing decode.
+    let meta_null_err = must(HistoryKeeperMsg::decode(
+        &json!({
+            "error": Value::Null,
+            "channel": CHAN_ID,
+            "txid": 9,
+            "validateKey": "vk_b64=="
+        })
+        .to_string(),
+    ));
+    assert_eq!(
+        meta_null_err,
+        HistoryKeeperMsg::Metadata {
+            txid: 9,
+            channel: CHAN_ID.to_owned(),
+            validate_key: Some("vk_b64==".to_owned()),
+        }
+    );
+
+    let done_false_err = must(HistoryKeeperMsg::decode(
+        &json!({
+            "error": false,
+            "state": 1,
+            "channel": CHAN_ID,
+            "txid": 10
+        })
+        .to_string(),
+    ));
+    assert_eq!(
+        done_false_err,
+        HistoryKeeperMsg::SyncDone {
+            txid: 10,
+            channel: CHAN_ID.to_owned(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn loopback_ws_join_and_sync_emits_validate_key_and_rejects_mismatched_jack() {
+    let listener = must(TcpListener::bind("127.0.0.1:0").await);
+    let addr = must(listener.local_addr());
+    let ws_url = format!("ws://{addr}/cryptpad_websocket");
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = must(listener.accept().await);
+        let mut ws = must(accept_async(stream).await);
+        send_server_frame(
+            &mut ws,
+            &ServerFrame::Ident(String::new(), MY_UID.to_owned()),
+        )
+        .await;
+
+        // First join: emit mismatched JACK channel to verify UnexpectedFrame rejection.
+        let (bad_join_seq, bad_chan) = expect_client_join(&mut ws).await;
+        assert_eq!(bad_chan, CHAN_ID);
+        send_server_frame(
+            &mut ws,
+            &ServerFrame::Jack(bad_join_seq, "different_channel".to_owned()),
+        )
+        .await;
+
+        // Second join: normal handshake and verify GET_HISTORY metadata.validateKey.
+        let (join_seq, chan) = expect_client_join(&mut ws).await;
+        assert_eq!(chan, CHAN_ID);
+        send_server_frame(&mut ws, &ServerFrame::Jack(join_seq, CHAN_ID.to_owned())).await;
+        send_server_frame(
+            &mut ws,
+            &ServerFrame::Join(HK_UID.to_owned(), CHAN_ID.to_owned()),
+        )
+        .await;
+        send_server_frame(
+            &mut ws,
+            &ServerFrame::Join(MY_UID.to_owned(), CHAN_ID.to_owned()),
+        )
+        .await;
+
+        let (hist_seq, hist_payload) = expect_client_msg(&mut ws, HK_UID).await;
+        send_server_frame(&mut ws, &ServerFrame::Ack(hist_seq)).await;
+        let parsed: Value = must(serde_json::from_str(&hist_payload));
+        let opts = must_some(parsed.get(2).and_then(Value::as_object), "GET_HISTORY opts");
+        let txid = must_some(opts.get("txid").and_then(Value::as_u64), "GET_HISTORY txid");
+        assert_eq!(
+            opts.get("metadata")
+                .and_then(|m| m.get("validateKey"))
+                .and_then(Value::as_str),
+            Some("caller_vk_b64==")
+        );
+
+        send_server_frame(
+            &mut ws,
+            &ServerFrame::Msg(
+                HK_UID.to_owned(),
+                MY_UID.to_owned(),
+                json!({"state": 1, "channel": CHAN_ID, "txid": txid}).to_string(),
+            ),
+        )
+        .await;
+    });
+
+    let mut session = must(NetfluxSession::connect(&ws_url).await);
+
+    match session.join_and_sync(CHAN_ID, None, &[]).await {
+        Err(NetfluxError::UnexpectedFrame(msg)) => {
+            assert!(msg.contains("different_channel"));
+        }
+        Ok(_)
+        | Err(
+            NetfluxError::WebSocket(_)
+            | NetfluxError::Json(_)
+            | NetfluxError::InvalidFrame(_)
+            | NetfluxError::Crypto(_)
+            | NetfluxError::ConnectionClosed
+            | NetfluxError::ServerError { .. }
+            | NetfluxError::ChannelError { .. }
+            | NetfluxError::MissingHistoryKeeper
+            | NetfluxError::RpcError { .. }
+            | NetfluxError::Timeout(_),
+        ) => unreachable!("expected UnexpectedFrame on mismatched JACK"),
+    }
+
+    let synced = must(
+        session
+            .join_and_sync(CHAN_ID, Some("caller_vk_b64=="), &[])
+            .await,
+    );
+    assert_eq!(synced.validate_key.as_deref(), Some("caller_vk_b64=="));
+
+    must(server_task.await);
+}
+
+#[tokio::test]
+async fn loopback_ws_unauthenticated_rpc_error_and_success_forms() {
+    let listener = must(TcpListener::bind("127.0.0.1:0").await);
+    let addr = must(listener.local_addr());
+    let ws_url = format!("ws://{addr}/cryptpad_websocket");
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = must(listener.accept().await);
+        let mut ws = must(accept_async(stream).await);
+        complete_minimal_join_and_empty_sync(&mut ws).await;
+
+        let replies = [
+            |txid: &str| json!([txid, "EPERM"]),
+            |txid: &str| json!([txid, "ERROR", "ENOENT"]),
+            |txid: &str| json!([txid, Value::Null, 1234]),
+            |txid: &str| json!([txid, 1234]),
+        ];
+
+        for make_reply in replies {
+            let (seq, payload) = expect_client_msg(&mut ws, HK_UID).await;
+            send_server_frame(&mut ws, &ServerFrame::Ack(seq)).await;
+            let parsed: Value = must(serde_json::from_str(&payload));
+            let txid = must_some(parsed.get(0).and_then(Value::as_str), "rpc txid").to_owned();
+            send_server_frame(
+                &mut ws,
+                &ServerFrame::Msg(
+                    HK_UID.to_owned(),
+                    MY_UID.to_owned(),
+                    make_reply(&txid).to_string(),
+                ),
+            )
+            .await;
+        }
+    });
+
+    let mut session = must(NetfluxSession::connect(&ws_url).await);
+    let _synced = must(session.join_and_sync(CHAN_ID, None, &[]).await);
+
+    match session
+        .rpc_unauthenticated("GET_FILE_SIZE", json!("f1"))
+        .await
+    {
+        Err(NetfluxError::RpcError { code }) => assert_eq!(code, "EPERM"),
+        Ok(_)
+        | Err(
+            NetfluxError::WebSocket(_)
+            | NetfluxError::Json(_)
+            | NetfluxError::InvalidFrame(_)
+            | NetfluxError::Crypto(_)
+            | NetfluxError::ConnectionClosed
+            | NetfluxError::ServerError { .. }
+            | NetfluxError::ChannelError { .. }
+            | NetfluxError::MissingHistoryKeeper
+            | NetfluxError::Timeout(_)
+            | NetfluxError::UnexpectedFrame(_),
+        ) => unreachable!("expected RpcError(EPERM)"),
+    }
+
+    match session
+        .rpc_unauthenticated("GET_FILE_SIZE", json!("f2"))
+        .await
+    {
+        Err(NetfluxError::RpcError { code }) => assert_eq!(code, "ENOENT"),
+        Ok(_)
+        | Err(
+            NetfluxError::WebSocket(_)
+            | NetfluxError::Json(_)
+            | NetfluxError::InvalidFrame(_)
+            | NetfluxError::Crypto(_)
+            | NetfluxError::ConnectionClosed
+            | NetfluxError::ServerError { .. }
+            | NetfluxError::ChannelError { .. }
+            | NetfluxError::MissingHistoryKeeper
+            | NetfluxError::Timeout(_)
+            | NetfluxError::UnexpectedFrame(_),
+        ) => unreachable!("expected RpcError(ENOENT)"),
+    }
+
+    let size_null_slot = must(
+        session
+            .rpc_unauthenticated("GET_FILE_SIZE", json!("f3"))
+            .await,
+    );
+    assert_eq!(size_null_slot, json!(1234));
+
+    let size_direct_slot = must(
+        session
+            .rpc_unauthenticated("GET_FILE_SIZE", json!("f4"))
+            .await,
+    );
+    assert_eq!(size_direct_slot, json!(1234));
+
+    must(server_task.await);
+}
+
+#[tokio::test]
+async fn loopback_ws_keepalive_ping_at_15s_and_error_cleanup() {
+    tokio::time::pause();
+
+    let listener = must(TcpListener::bind("127.0.0.1:0").await);
+    let addr = must(listener.local_addr());
+    let ws_url = format!("ws://{addr}/cryptpad_websocket");
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = must(listener.accept().await);
+        let mut ws = must(accept_async(stream).await);
+        send_server_frame(
+            &mut ws,
+            &ServerFrame::Ident(String::new(), MY_UID.to_owned()),
+        )
+        .await;
+
+        let (bcast_seq, payload) = expect_client_msg(&mut ws, CHAN_ID).await;
+        assert_eq!(payload, "wait_for_ping");
+
+        // Do not reply yet; wait for the client's 15s keepalive PING.
+        let ping_seq = match recv_client_frame(&mut ws).await {
+            ClientFrame::Ping(seq) => seq,
+            ClientFrame::Pong(_)
+            | ClientFrame::Join(_, _)
+            | ClientFrame::Leave(_, _, _)
+            | ClientFrame::Msg(_, _, _) => unreachable!("expected keepalive PING"),
+        };
+
+        // Reply to the keepalive PING with ServerFrame::Error to verify keepalive cleanup.
+        send_server_frame(
+            &mut ws,
+            &ServerFrame::Error(
+                ping_seq,
+                "EPING".to_owned(),
+                "keepalive rejected".to_owned(),
+            ),
+        )
+        .await;
+        send_server_frame(&mut ws, &ServerFrame::Ack(bcast_seq)).await;
+    });
+
+    let mut session = must(NetfluxSession::connect(&ws_url).await);
+    let started = tokio::time::Instant::now();
+    let ack = must(session.broadcast(CHAN_ID, "wait_for_ping").await);
+    assert!(ack.remote_messages_before_ack.is_empty());
+    assert!(started.elapsed() >= Duration::from_secs(15));
+    assert!(started.elapsed() < Duration::from_secs(90));
+
+    must(server_task.await);
+}
+
+#[tokio::test]
+async fn loopback_ws_silent_server_triggers_90s_timeout() {
+    tokio::time::pause();
+
+    let listener = must(TcpListener::bind("127.0.0.1:0").await);
+    let addr = must(listener.local_addr());
+    let ws_url = format!("ws://{addr}/cryptpad_websocket");
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = must(listener.accept().await);
+        let mut ws = must(accept_async(stream).await);
+        send_server_frame(
+            &mut ws,
+            &ServerFrame::Ident(String::new(), MY_UID.to_owned()),
+        )
+        .await;
+
+        let (_bcast_seq, _payload) = expect_client_msg(&mut ws, CHAN_ID).await;
+        // Drain client keepalive pings silently until the client closes after 90s.
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Close(_) = msg {
+                break;
+            }
+        }
+    });
+
+    let mut session = must(NetfluxSession::connect(&ws_url).await);
+    let started = tokio::time::Instant::now();
+    match session.broadcast(CHAN_ID, "silent_server").await {
+        Err(NetfluxError::Timeout(_)) => {
+            assert!(started.elapsed() >= Duration::from_secs(90));
+        }
+        Ok(_)
+        | Err(
+            NetfluxError::WebSocket(_)
+            | NetfluxError::Json(_)
+            | NetfluxError::InvalidFrame(_)
+            | NetfluxError::Crypto(_)
+            | NetfluxError::ConnectionClosed
+            | NetfluxError::ServerError { .. }
+            | NetfluxError::ChannelError { .. }
+            | NetfluxError::MissingHistoryKeeper
+            | NetfluxError::RpcError { .. }
+            | NetfluxError::UnexpectedFrame(_),
+        ) => unreachable!("expected Timeout after 90s"),
+    }
+
+    drop(session);
+    must(server_task.await);
+}
+
+#[tokio::test]
+async fn loopback_ws_paused_session_over_90s_between_calls_succeeds() {
+    tokio::time::pause();
+
+    let listener = must(TcpListener::bind("127.0.0.1:0").await);
+    let addr = must(listener.local_addr());
+    let ws_url = format!("ws://{addr}/cryptpad_websocket");
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = must(listener.accept().await);
+        let mut ws = must(accept_async(stream).await);
+        send_server_frame(
+            &mut ws,
+            &ServerFrame::Ident(String::new(), MY_UID.to_owned()),
+        )
+        .await;
+
+        let (bcast_seq, payload) = expect_client_msg(&mut ws, CHAN_ID).await;
+        assert_eq!(payload, "after_idle_pause");
+        send_server_frame(&mut ws, &ServerFrame::Ack(bcast_seq)).await;
+
+        let leave_seq = expect_client_leave(&mut ws, CHAN_ID, "done").await;
+        send_server_frame(&mut ws, &ServerFrame::Ack(leave_seq)).await;
+    });
+
+    let mut session = must(NetfluxSession::connect(&ws_url).await);
+
+    // Pause > 90s between caller operations on the reused session.
+    tokio::time::advance(Duration::from_secs(120)).await;
+
+    let ack = must(session.broadcast(CHAN_ID, "after_idle_pause").await);
+    assert!(ack.remote_messages_before_ack.is_empty());
+
+    // Pause > 90s again before leave.
+    tokio::time::advance(Duration::from_secs(120)).await;
+    must(session.leave(CHAN_ID, "done").await);
+
+    must(server_task.await);
 }

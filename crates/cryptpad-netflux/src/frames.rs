@@ -285,7 +285,10 @@ impl HistoryKeeperMsg {
             ));
         };
 
-        if let Some(err_val) = obj.get("error") {
+        if let Some(err_val) = obj.get("error")
+            && !err_val.is_null()
+            && *err_val != Value::Bool(false)
+        {
             let code = require_str(Some(err_val), "channel error code")?;
             let channel = require_str(obj.get("channel"), "channel error channel")?;
             let txid = match obj.get("txid") {
