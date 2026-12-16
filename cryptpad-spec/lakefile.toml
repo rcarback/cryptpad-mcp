@@ -1,0 +1,10 @@
+name = "cryptpad_spec"
+version = "0.1.0"
+defaultTargets = ["CryptPad"]
+
+[[lean_lib]]
+name = "CryptPad"
+
+[[lean_exe]]
+name = "cryptpad-oracle"
+root = "CryptPad.Oracle"

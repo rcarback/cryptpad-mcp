@@ -16,6 +16,7 @@ edition = "2024"
 rust-version = "1.98.1"
 version = "0.1.0"
 license = "AGPL-3.0-or-later"
+repository = "https://github.com/rcarback/cryptpad-mcp"
 
 [workspace.dependencies]
 sha2 = "0.11.3"

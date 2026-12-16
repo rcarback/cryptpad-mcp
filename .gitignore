@@ -1,4 +1,6 @@
 /target/
+/cryptpad-spec/.lake/
+.code-review-graph/
 .superpowers/
 .tmp/
 .DS_Store

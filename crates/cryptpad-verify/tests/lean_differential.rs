@@ -84,7 +84,7 @@ fn resolve_oracle_path() -> PathBuf {
         return PathBuf::from(env_path);
     }
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../cryptpad-spec/.lake/build/bin/cryptpad-oracle")
+        .join("../../cryptpad-spec/.lake/build/bin/cryptpad-oracle")
 }
 
 fn query_oracle(request: &str) -> Result<String, TestCaseError> {
