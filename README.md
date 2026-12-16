@@ -29,6 +29,7 @@ OnlyOffice `x2t` checkpoints, Teams, Shared Folders, Mailboxes, Forms, and ACL a
 | `crates/cryptpad-client/` | High-level async pad, CryptDrive, and blob client |
 | `crates/cryptpad-mcp/` | Stdio MCP server binary (`cryptpad-mcp`) |
 | `crates/cryptpad-verify/` | `proptest` differential test suite against `cryptpad-oracle` |
+| `skills/cryptpad-mcp/` | Agent skill covering server setup, key handling, and tool usage |
 
 ## Prerequisites
 
