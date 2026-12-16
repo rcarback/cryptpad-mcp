@@ -1,0 +1,18 @@
+[package]
+name = "cryptpad-verify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+cryptpad-blob = { path = "../cryptpad-blob" }
+cryptpad-chainpad = { path = "../cryptpad-chainpad" }
+cryptpad-encoding = { path = "../cryptpad-encoding" }
+cryptpad-netflux = { path = "../cryptpad-netflux" }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

@@ -8,6 +8,7 @@ members = [
     "crates/cryptpad-netflux",
     "crates/cryptpad-client",
     "crates/cryptpad-mcp",
+    "crates/cryptpad-verify",
 ]
 
 [workspace.package]
